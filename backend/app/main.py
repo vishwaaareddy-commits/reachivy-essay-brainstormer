@@ -14,7 +14,8 @@ from .db import BSession, Message, Outline, SessionLocal, Strategy, init_db
 app = FastAPI(title="ReachIvy Essay Brainstormer API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[config.FRONTEND_ORIGIN, "http://127.0.0.1:3000"],
+    allow_origins=config.ALLOWED_ORIGINS,
+    allow_origin_regex=config.FRONTEND_ORIGIN_REGEX or None,
     allow_methods=["*"],
     allow_headers=["*"],
 )

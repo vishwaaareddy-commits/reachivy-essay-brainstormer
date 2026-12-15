@@ -18,6 +18,14 @@ TRANSCRIBE_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")
 TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-6-luna")
 VOICE = os.getenv("REALTIME_VOICE", "marin")
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
+# Allowed browser origins (CORS + the voice WebSocket). FRONTEND_ORIGIN may hold several, comma-separated.
+# Trailing slashes are removed because browsers never send one. Local dev origins are always allowed.
+ALLOWED_ORIGINS = list(dict.fromkeys(
+    [o.strip().rstrip("/") for o in FRONTEND_ORIGIN.split(",") if o.strip()]
+    + ["http://localhost:3000", "http://127.0.0.1:3000"]
+))
+# Optional regex for preview deployments, e.g. ^https://reachivy-essay-brainstormer-[a-z0-9-]+\.vercel\.app$
+FRONTEND_ORIGIN_REGEX = os.getenv("FRONTEND_ORIGIN_REGEX", "").strip()
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES_PER_SESSION", "200"))
 AI_RPM = int(os.getenv("AI_REQUESTS_PER_MINUTE", "20"))
 VOICE_STARTS_PER_HOUR = int(os.getenv("VOICE_STARTS_PER_HOUR", "12"))

@@ -15,6 +15,7 @@ import io
 import json
 import logging
 import math
+import re
 import time
 import wave
 from collections import deque
@@ -141,7 +142,10 @@ async def _connect():
 
 
 def _origin_ok(ws: WebSocket) -> bool:
-    return ws.headers.get("origin") in (config.FRONTEND_ORIGIN, "http://127.0.0.1:3000", "http://localhost:3000")
+    origin = (ws.headers.get("origin") or "").rstrip("/")
+    if origin in config.ALLOWED_ORIGINS:
+        return True
+    return bool(config.FRONTEND_ORIGIN_REGEX and re.match(config.FRONTEND_ORIGIN_REGEX, origin))
 
 
 async def handle(ws: WebSocket) -> None:

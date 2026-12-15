@@ -38,7 +38,7 @@ export async function api<T>(path: string, method = "GET", body?: unknown): Prom
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new Error(`Cannot reach the app server at ${BASE}. Make sure the backend is running (npm run dev) and try again.`);
+    throw new Error(`Cannot reach the app server at ${BASE}. The server may be offline or still waking up, the address may be wrong, or the server may not allow this website (CORS). Try again in a minute.`);
   }
   if (!r.ok) {
     let msg = r.statusText;
