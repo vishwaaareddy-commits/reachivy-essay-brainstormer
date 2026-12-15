@@ -1,0 +1,12 @@
+{
+  "name": "reachivy-essay-brainstormer",
+  "private": true,
+  "scripts": {
+    "setup": "docker compose up -d && cd backend && python -m venv .venv && .venv\\Scripts\\python -m pip install --upgrade pip && .venv\\Scripts\\python -m pip install -r requirements.txt && cd ../frontend && npm install",
+    "db": "docker compose up -d",
+    "backend": "cd backend && .venv\\Scripts\\python -m uvicorn app.main:app --reload --port 8000",
+    "frontend": "cd frontend && npm run dev",
+    "dev": "concurrently -n api,web -c blue,green \"npm:backend\" \"npm:frontend\""
+  },
+  "devDependencies": { "concurrently": "^9.1.0" }
+}
