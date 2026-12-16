@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, Hourglass, Loader2, Mic, MicOff, PhoneOff, Send } from "lucide-react";
-import { api, Msg, SessionData } from "@/lib/api";
+import { ANSWER_FIELDS, api, Coverage, Msg, SessionData } from "@/lib/api";
 import { useRealtime } from "@/lib/useRealtime";
 import { Err, Instructions, Ivy, IvyState } from "./Shell";
 
@@ -20,7 +20,7 @@ export function Conversation({ session, onDone }: { session: SessionData; onDone
   const voiceAvailable = session.voice_available;
   const [typedOnly, setTypedOnly] = useState(false);
   const [secs, setSecs] = useState(600);
-  const [covered, setCovered] = useState(0);
+  const [evidence, setEvidence] = useState<Coverage | null>(null);
   const endAt = useRef<number | null>(null);
   const studentTurns = msgs.filter((m) => m.role === "student").length;
 
@@ -43,14 +43,16 @@ export function Conversation({ session, onDone }: { session: SessionData; onDone
     if (timeUp && v.status === "live") v.stop("The 10-minute session is over, so the voice call was ended.");
   }, [timeUp]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Questions answered = discovery areas actually found in the conversation (server-side extraction, nothing saved).
+  // Evidence strength comes from the server's readiness check, not from how many fields have text.
+  const heard = msgs.filter((m) => m.role === "student" && m.content !== "\u2026").length; // waits for voice transcripts
   useEffect(() => {
     if (studentTurns === 0) return;
+    let current = true; // a slow reply for an earlier turn must not replace a newer one
     const t = setTimeout(() => {
-      api<{ covered: number }>(`/api/sessions/${session.id}/coverage`, "POST").then((r) => setCovered(r.covered)).catch(() => {});
+      api<Coverage>(`/api/sessions/${session.id}/coverage`, "POST").then((r) => { if (current) setEvidence(r); }).catch(() => {});
     }, 4000);
-    return () => clearTimeout(t);
-  }, [studentTurns, session.id]);
+    return () => { current = false; clearTimeout(t); };
+  }, [studentTurns, heard, session.id]);
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [msgs]);
   useEffect(() => () => v.stop(), []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -102,7 +104,11 @@ export function Conversation({ session, onDone }: { session: SessionData; onDone
     v.status === "ended" ? "Disconnected" : v.status === "error" ? "Voice unavailable" :
     typedOnly ? "Typing mode" : voiceAvailable ? "Voice is off" : session.mock_mode ? "Voice unavailable (mock mode)" : "Typed conversation (voice not enabled)";
   const mm = String(Math.floor(secs / 60)).padStart(2, "0"), ss = String(secs % 60).padStart(2, "0");
-  const answered = covered;
+  const levels = ANSWER_FIELDS.map(([k, label]) => ({ label, level: evidence?.categories[k] ?? "missing" }));
+  const count = (l: string) => levels.filter((x) => x.level === l).length;
+  const evidenceText = evidence?.ready
+    ? "Enough evidence for a strategy"
+    : `Evidence: ${count("ready")} strong, ${count("thin")} partial${evidence?.next_gap ? ` · next: ${evidence.next_gap.toLowerCase()}` : ""}`;
   const canVoice = voiceAvailable && !typedOnly;
 
   return (
@@ -116,7 +122,12 @@ export function Conversation({ session, onDone }: { session: SessionData; onDone
       <div className="grad-panel shadow-card">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
           <h2 className="text-sm font-semibold">Information Capture</h2>
-          <span className="text-xs text-muted">{answered}/8 questions answered</span>
+          <span className="flex items-center gap-2 text-xs text-muted">
+            <span className="flex gap-0.5" aria-hidden="true">
+              {levels.map((x) => <span key={x.label} title={`${x.label}: ${x.level === "ready" ? "strong" : x.level === "thin" ? "partial" : "not yet"}`} className={`h-2 w-3 rounded-sm ${x.level === "ready" ? "bg-pine" : x.level === "thin" ? "bg-clay/50" : "bg-line"}`} />)}
+            </span>
+            <span className={evidence?.ready ? "font-semibold text-pine" : ""}>{evidenceText}</span>
+          </span>
           <span className={`flex items-center gap-1.5 text-xs ${timeUp ? "font-semibold text-clay" : secs <= 60 && started ? "text-clay" : "text-ink/70"}`} aria-label="Time remaining"><Hourglass size={13} /> {mm}:{ss} mins</span>
         </div>
 

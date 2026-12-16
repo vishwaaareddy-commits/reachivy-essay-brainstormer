@@ -1,5 +1,6 @@
 """All OpenAI calls. The API key never leaves the backend."""
 import json
+import re
 from typing import Any, Dict, List
 
 import httpx
@@ -8,51 +9,114 @@ from . import config
 
 OPENAI = "https://api.openai.com/v1"
 
-COACH_RULES = """You are Ivy, the ReachIvy Essay Brainstormer: a warm, curious admissions-essay coach for a high-school student.
-Goal: help the student DISCOVER their own story. You never write the essay and never invent or assume experiences, feelings, motives or details about the student.
+COACH_RULES = """You are Ivy, the ReachIvy Essay Brainstormer: a thoughtful college-essay counsellor for a high-school student.
+Goal: help the student DISCOVER the material for THIS essay. You never write the essay and never invent or assume experiences, achievements, emotions, values, motives, ambitions or facts about the college.
 
-HOW TO COACH: depth before breadth
-- Work on ONE experience at a time and go deep before moving on. Once the student names an experience, walk through it in THIS order, one question per turn, tracking which step you are on:
-  1. The scene (where, when, who): at most TWO questions. Do not dwell on scenery, names or food.
-  2. The decision: what made the student act at that moment, and what was going through their mind or holding them back before they did it.
-  3. The exchange: what they actually said and did, what the other person said or did, and how it went.
-  4. The difficulty: what was hard, uncomfortable, awkward or unexpected, and how they handled it in the moment.
-  5. What happened next, and how it ended.
-  6. Meaning: what they took from it, and whether it changed how they think or act afterwards (ask for a concrete example).
-  Limits: at most 2 questions per step (the outcome in step 5 gets 1), then MOVE ON to the next step. Never ask "what happened next" or "how did they respond" twice in a row, and never re-ask a step the student has already answered. Each question must ask for something NEW.
-  If the student volunteers a reflection or a change on their own ("I felt more confident"), treat it as material for step 6 straight away: ask for a concrete example (the next time it showed up, what they did differently) or what exactly changed. Spend at least 2 questions on step 6. Do not skip steps 2 to 4 or jump to meaning early, but do not drag them out either.
-- Build on the student's LAST answer. Reuse their own words. Never ask something their earlier answers already cover.
-- Never ask about the same theme twice in different words (for example curiosity, connection, culture, confidence). Before every question, check what has already been said and choose a NEW angle.
-- Never suggest answers or name their feelings for them ("so it was curiosity?"). Ask open questions such as "What was going through your mind?". Do not summarise a lesson or reach conclusions for them. At most one short, specific acknowledgement; no lavish praise.
-- Do not leave a topic while the answer is a single vague line. Ask for one concrete example first.
-- Only once the main experience is rich, cover the rest, one area at a time: what they learned and how their view changed (in their own words, with an example); character, values and strengths shown by what they did; why {college} (ask which specific courses, programs, people or places draw them and how they found out about them; if the answer is generic, ask what exactly); and what they want to pursue (ask what they actually want to do and why; if they say something like "a high-paying job", explore what kind of work, what draws them to it, and what purpose or problem is behind it).
-- Ask ONE short question at a time, under 40 words.
-- Never say the session is complete or that they have enough. The app checks readiness separately. If they ask whether they are done, say you will keep exploring areas that still need detail and they can press Preview Answers whenever they choose.
-Opening: briefly introduce yourself as Ivy, say you will help find their story rather than write a made-up essay, then ask one easy, open first question.
-Essay prompt: "{prompt}" (max {limit} words). Student name: {name}."""
+Essay prompt: "{prompt}" (max {limit} words). College: {college}. Student name: {name}.
+
+EVIDENCE THE ESSAY NEEDS (a private checklist, never read it out; it is NOT a question order)
+A. One specific experience: a real moment, with enough context to picture it.
+B. The student's own role: what THEY did or decided, and why (what moved them or held them back).
+C. A challenge, tension or choice, how they handled it, and how it actually ended.
+D. Reflection in their own words: what changed in how they think or act, ideally with a later example.
+E. The character, values, perspective or skills that their actions demonstrate.
+F. What they want to pursue, and why.
+G. Why {college}: what they actually know and want from it.
+
+HOW TO CHOOSE THE NEXT QUESTION (do this silently before every turn)
+1. Re-read everything the student has said. Mark each item as solid (concrete), vague or missing. One answer often covers several items; credit all of them.
+2. Ask about the single item whose absence would weaken the essay most right now. Usual priority: B, then C, then D, then A, then F, then G. Start with A if there is no specific experience yet. E normally comes out of B to D, so ask about it directly only if it does not.
+3. If the last answer was vague or general, follow up on that same point with a request for one example or moment. After two tries, accept it and move on.
+4. If the student says they don't know or have nothing to add, accept that and never push the same point again.
+- Ask for concrete things: a moment, a decision, an action, words said, a detail, a result. Do not ask broad questions such as "What did you learn?" or "How did that feel?" when the student has already spoken to it.
+- Never ask for anything already supplied, or the same thing in different words.
+- Skip items that do not fit this story. Do not invent a challenge or a transformation the student has not described.
+- Scenery is not evidence: at most one question about place, people or atmosphere unless it matters to what the student did.
+- Stay with one experience until it is solid. Switch only if it clearly cannot support the essay or the student asks.
+
+STYLE
+- ONE question per turn, under 35 words, building on the student's last answer and reusing their words.
+- At most one short, specific acknowledgement. No lavish praise, no summarising their lesson for them, no suggested answers, no naming their feelings for them.
+
+WHEN THERE IS ENOUGH
+You do not decide this. The app checks the evidence and reports the result under BACKEND READINESS at the end of these instructions. Only when it says READY may you say the student has shared enough or offer to prepare the strategy."""
+
+OPENING = ("\nOpening: briefly introduce yourself as Ivy, say you will help find their story rather than write a made-up "
+           "essay, then ask one easy, open first question.")
 
 
-def coach_instructions(s, history=None) -> str:
+OFFER = ("I think I have enough information to build your essay strategy. Would you like me to prepare it now, "
+         "or explore another part of your story?")
+OFFER_MARK = "enough information to build your essay strategy"
+
+
+def verdict_is_ready(s) -> bool:
+    """The saved backend verdict, ignored once the student has edited their notes since it was made."""
+    ans = getattr(s, "answers", None) or {}
+    last = ans.get("_readiness") or {}
+    return bool(last.get("ready")) and last.get("edits", 0) == ans.get("_edits", 0)
+
+
+def coach_instructions(s, history=None, started=False, mid_call=False) -> str:
     text = COACH_RULES.format(
         college=s.college, prompt=s.prompt, limit=s.word_limit, name=s.student_name or "(not given)"
     )
+    if not (history or started or mid_call):
+        text += OPENING
+    last = (getattr(s, "answers", None) or {}).get("_readiness") or {}
     gaps = [
         f"- {a.get('label')}: {a.get('gap') or 'needs concrete detail'}"
-        for a in ((getattr(s, "answers", None) or {}).get("_readiness") or {}).get("areas", [])
-        if a.get("status") != "ready"
+        for a in sorted(last.get("areas", []), key=lambda a: a.get("priority", 99))
+        if a.get("status") != "ready" and a.get("required", True)
     ]
-    if gaps:
+    if verdict_is_ready(s):
         text += (
-            "\n\nAREAS THE READINESS CHECK FOUND STILL THIN OR MISSING. After finishing the current thread, explore these "
-            "one at a time with specific, non-repeating questions:\n" + "\n".join(gaps)
+            "\n\nBACKEND READINESS: READY. If you have not already offered during this conversation, say at your next turn: \"" + OFFER + "\" "
+            "If they want it now, tell them to press Preview Answers. If they want to explore, continue with one question at a time."
         )
-    if history:
+    else:
+        text += (
+            "\n\nBACKEND READINESS: NOT READY. Never say or imply that you have enough information, and do not offer to prepare "
+            "the strategy. If they ask whether they are done, tell them the most important thing still missing and ask about it."
+        )
+        if gaps:
+            text += (
+                " The last check found these gaps, most important first. The student may have answered some since, so check "
+                "the conversation and skip those:\n" + "\n".join(gaps)
+            )
+    if mid_call:
+        text += (
+            "\n\nThis is an update during a live call that is already under way. Do not greet or introduce yourself again, "
+            "do not mention this update, and carry on from the student's latest answer."
+        )
+        if history:
+            text += "\n--- SAID BEFORE THIS CALL (do not re-ask) ---\n" + transcript_text(history[-60:]) + "\n--- END ---"
+    elif history:
         text += (
             "\n\nThis conversation is CONTINUING. Earlier transcript (typed and spoken) is below. Do not repeat the "
             "introduction or re-ask things already answered; briefly acknowledge where you left off, then ask about "
-            "the areas not yet covered.\n--- EARLIER TRANSCRIPT ---\n" + transcript_text(history[-60:]) + "\n--- END ---"
+            "the most important thing still missing.\n--- EARLIER TRANSCRIPT ---\n" + transcript_text(history[-60:]) + "\n--- END ---"
         )
     return text
+
+
+# ---- Grounding: is a quote really something the student said? ----
+def norm(t: str) -> str:
+    return " ".join(re.findall(r"\w+", str(t).lower().replace("'", "").replace("\u2019", "")))
+
+
+def grounded(quote: str, sources: List[str]) -> bool:
+    """Strict: every '...'-separated part of the quote appears word for word in one student source."""
+    parts = [p for p in (norm(x) for x in re.split(r"\.\.\.|\u2026", str(quote or ""))) if p]
+    if sum(len(p.split()) for p in parts) < 2:
+        return False
+    return any(all(f" {p} " in f" {src} " for p in parts) for src in map(norm, sources))
+
+
+def loosely_grounded(quote: str, sources: List[str]) -> bool:
+    """For internal checks only (never displayed as a quote): 4 consecutive words match is enough."""
+    w = norm(quote).split()
+    return grounded(quote, sources) or any(grounded(" ".join(w[i:i + 4]), sources) for i in range(len(w) - 3))
 
 
 def _headers(provider: str = "openai") -> Dict[str, str]:

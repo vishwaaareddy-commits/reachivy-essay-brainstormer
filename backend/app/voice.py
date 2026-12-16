@@ -200,11 +200,37 @@ async def handle(ws: WebSocket) -> None:
     async def up_send(o: dict):
         await up.send(json.dumps(o))
 
+    instructions = ai.coach_instructions(s, hist)  # same coach rules + the stored typed/spoken history
+    checks: set = set()
+    guidance = ai.coach_instructions(s, hist, mid_call=True)  # baseline: update only when this changes
+    seq = {"next": 0, "applied": 0}
+
+    async def recheck(n: int):
+        """After a student turn: run the backend readiness check and, if the guidance changed, tell the live coach.
+        It runs beside the conversation, so Ivy acts on the result from the following turn."""
+        nonlocal guidance
+        try:
+            fresh = await asyncio.to_thread(m.voice_instructions, sid, hist)
+            if n < seq["applied"]:
+                return  # a later check already finished; never put older guidance back
+            seq["applied"] = n
+            if fresh and fresh != guidance:
+                guidance = fresh
+                await up_send({"type": "session.update", "session": {"type": "realtime", "instructions": fresh}})
+        except Exception as e:
+            log.warning("%s readiness update failed: %s", tag, type(e).__name__)
+
+    def schedule_recheck():
+        seq["next"] += 1
+        task = asyncio.create_task(recheck(seq["next"]))
+        checks.add(task)
+        task.add_done_callback(checks.discard)
+
     await up_send({
         "type": "session.update",
         "session": {
             "type": "realtime",
-            "instructions": ai.coach_instructions(s, hist),  # same coach rules + the stored typed/spoken history
+            "instructions": instructions,
             "output_modalities": ["audio"],
             "audio": {
                 # eagerness "low": waits longer before deciding the student has finished, so thinking pauses mid-answer are tolerated.
@@ -227,6 +253,7 @@ async def handle(ws: WebSocket) -> None:
         if text:
             await asyncio.to_thread(_update, mid, text)
             await tell(type="student_final", id=mid, text=text)
+            schedule_recheck()
         else:
             await asyncio.to_thread(_delete, mid)
             await tell(type="student_drop", id=mid)
@@ -293,6 +320,7 @@ async def handle(ws: WebSocket) -> None:
                     await up_send({"type": "conversation.item.create",
                                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": txt}]}})
                     await up_send({"type": "response.create"})
+                    schedule_recheck()
 
     async def up_to_client():
         async for raw in up:
@@ -306,6 +334,7 @@ async def handle(ws: WebSocket) -> None:
                 log.info("%s ready: browser told to start streaming mic; coach opening requested", tag)
                 await tell(type="ready")
                 await up_send({"type": "response.create"})  # the coach speaks first (or resumes)
+                schedule_recheck()  # catch up on anything said since the last check (no model call if nothing is new)
             elif t == "response.output_audio.delta":
                 pcm_out = base64.b64decode(e.get("delta", ""))
                 st["resp_audio"] += len(pcm_out)
@@ -387,7 +416,7 @@ async def handle(ws: WebSocket) -> None:
                 await tell(type="error", message="The voice connection was interrupted. Press Reconnect, or keep typing.")
     finally:
         log.info("%s relay closing: frames_in=%d, upstream events seen=%s", tag, st["frames"], st["seen"])
-        for t_ in tasks:
+        for t_ in [*tasks, *checks]:
             t_.cancel()
         try:
             await up.close()

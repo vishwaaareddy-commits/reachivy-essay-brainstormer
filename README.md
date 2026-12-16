@@ -12,7 +12,7 @@ npm run setup                       # starts Postgres, creates venv, installs de
 npm run dev                         # backend :8000 + frontend :3000
 ```
 Open http://localhost:3000. Or run separately: `npm run db`, `npm run backend`, `npm run frontend`.
-Postgres is exposed on host port **5433** (to avoid clashing with a local Postgres on 5432). Tables are created automatically on backend start.
+Postgres is exposed on host port **5434** (to avoid clashing with a local Postgres on 5432). Tables are created automatically on backend start.
 
 ## Environment (backend/.env)
 | Variable | Purpose |

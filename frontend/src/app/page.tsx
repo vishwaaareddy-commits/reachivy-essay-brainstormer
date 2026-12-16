@@ -28,8 +28,11 @@ export default function Home() {
   const created = (x: SessionData) => { localStorage.setItem(KEY, x.id); setS(x); setStep(2); };
   const reset = () => { localStorage.removeItem(KEY); setS(null); setOutline(null); setResume(null); setStep(0); };
   const home = () => { if (step === 0 || confirm("Leave this session? Your progress is saved, and you can resume it from the start page in this browser.")) { setS(null); setOutline(null); setStep(0); } };
-  const doResume = (x: SessionData) => {
-    setS(x); setOutline(x.outline);
+  const doResume = async (old: SessionData) => {
+    // Always reload: the copy fetched when the page opened may be out of date.
+    let x: SessionData;
+    try { x = await api<SessionData>(`/api/sessions/${old.id}`); } catch (e: any) { setDown(e.message); return; }
+    setDown(""); setResume(x); setS(x); setOutline(x.outline);
     setStep(x.outline ? 5 : x.strategy ? 4 : Object.values(x.answers || {}).some(Boolean) ? 3 : 2);
   };
 
@@ -44,7 +47,7 @@ export default function Home() {
         {step === 1 && <InfoForm onCreated={created} />}
         {step === 2 && s && <Conversation session={s} onDone={(x) => { setS(x); setStep(3); }} />}
         {step === 3 && s && <Review session={s} onBack={() => setStep(2)} onNext={(x) => { setS(x); setStep(4); }} />}
-        {step === 4 && s?.strategy && <StrategyView session={s} onBack={() => setStep(3)} onNext={(o) => { setOutline(o); setStep(5); }} />}
+        {step === 4 && s?.strategy && <StrategyView session={s} onRegen={(strategy) => setS({ ...s, strategy, strategy_stale: false, outline: null })} onBack={() => setStep(3)} onNext={(o) => { setOutline(o); setStep(5); }} />}
         {step === 5 && s && outline && <OutlineView session={s} initial={outline} onBack={() => setStep(4)} onDelete={reset} />}
       </main>
     </>

@@ -63,13 +63,14 @@ export function Review({ session, onNext, onBack }: { session: SessionData; onNe
       {gate && (
         <div ref={gateRef} className="card mt-6 border-clay/40 bg-clay-soft/40 p-5">
           <h3 className="text-base font-semibold">Not enough yet for a strong essay strategy</h3>
-          <p className="mt-1 text-sm text-ink/70">We only use what you&rsquo;ve actually told us, so these areas still need real detail. Keep brainstorming with Ivy, or generate a strategy anyway and it will show what is missing.</p>
+          <p className="mt-1 text-sm text-ink/70">We only use what you&rsquo;ve actually told us, so the areas marked Needs detail or Missing still need it. Keep brainstorming with Ivy, or generate a strategy anyway and it will show what is missing.</p>
+          {gate.next_question && <p className="mt-3 text-sm font-medium">Most useful question to answer next: <span className="italic">{gate.next_question}</span></p>}
           <ul className="mt-4 space-y-3">
             {gate.areas.map((a) => (
               <li key={a.key} className="text-sm">
                 <div className="flex items-center gap-2">
                   <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${a.status === "ready" ? "bg-pine-soft text-pine" : a.status === "thin" ? "bg-white text-clay border border-clay/40" : "bg-clay text-white"}`}>
-                    {a.status === "ready" ? "Ready" : a.status === "thin" ? "Needs detail" : "Missing"}
+                    {a.status === "ready" ? "Ready" : a.required === false ? "Optional" : a.status === "thin" ? "Needs detail" : "Missing"}
                   </span>
                   <span className="font-medium">{a.label}</span>
                 </div>

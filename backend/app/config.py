@@ -12,7 +12,7 @@ if OPENROUTER_API_KEY.startswith("your-") or OPENROUTER_API_KEY.startswith("sk-o
     OPENROUTER_API_KEY = ""
 OPENROUTER_BASE = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 OPENROUTER_TEXT_MODEL = os.getenv("OPENROUTER_TEXT_MODEL", "openai/gpt-6-luna")
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://reachivy:reachivy@localhost:5433/reachivy")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://reachivy:reachivy@localhost:5434/reachivy")
 REALTIME_MODEL = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1")
 TRANSCRIBE_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")
 TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-6-luna")

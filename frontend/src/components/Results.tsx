@@ -6,14 +6,14 @@ import { Err, Instructions } from "./Shell";
 
 const asList = (v: string[] | string) => (Array.isArray(v) ? v : v ? [v] : []);
 
-export function StrategyView({ session, onNext, onBack }: { session: SessionData; onNext: (o: Outline) => void; onBack: () => void }) {
+export function StrategyView({ session, onNext, onBack, onRegen }: { session: SessionData; onNext: (o: Outline) => void; onBack: () => void; onRegen: (s: Strategy) => void }) {
   const [st, setSt] = useState<Strategy>(session.strategy!);
   const [busy, setBusy] = useState<"" | "regen" | "next">("");
   const [err, setErr] = useState("");
 
   async function regen() {
     setBusy("regen"); setErr("");
-    try { setSt(await api<Strategy>(`/api/sessions/${session.id}/strategy`, "POST")); } catch (e: any) { setErr(e.message); }
+    try { const fresh = await api<Strategy>(`/api/sessions/${session.id}/strategy`, "POST"); setSt(fresh); onRegen(fresh); } catch (e: any) { setErr(e.message); }
     setBusy("");
   }
   async function next() {
@@ -21,22 +21,53 @@ export function StrategyView({ session, onNext, onBack }: { session: SessionData
     try { onNext(await api<Outline>(`/api/sessions/${session.id}/outline`, "POST")); } catch (e: any) { setErr(e.message); setBusy(""); }
   }
 
-  const blocks: [string, React.ElementType, string | string[]][] = [
+  // Strategies saved before version 2 were never checked against the student's words, so nothing in them is "confirmed".
+  const checked = st.version === 2;
+  type Block = [string, React.ElementType, string | string[] | undefined];
+  const when = (yes: boolean | undefined, v: string | undefined) => (yes ? v : undefined);
+  const confirmed: Block[] = checked ? [
+    ["The scene", BookOpen, st.scene],
+    ["Your actions & decisions", ArrowRight, st.actions_and_decisions],
+    ["Challenge or turning point", Flag, st.turning_point],
+    ["Outcome", Check, st.outcome],
+    ["Your reflection", RefreshCw, when(st.reflection_confirmed, st.reflection)],
+    ["Why this college", Landmark, when(st.college_confirmed, st.college_connection)],
+    ["What you want to pursue", Puzzle, when(st.future_confirmed, st.future_goals_connection)],
+    ["Other facts you told us", Check, st.confirmed_facts],
+  ] : [];
+  const suggested: Block[] = [
     ["Central theme", Sparkles, st.central_theme],
+    ["Why this story", Check, st.why_this_story],
     ["Main message", Flag, st.main_message],
     ["Character & values shown", Heart, st.character_and_values],
-    ["College connection", Landmark, st.college_connection],
-    ["Future goals connection", Puzzle, st.future_goals_connection],
+    ["Reflection (inferred)", RefreshCw, when(checked && !st.reflection_confirmed && st.reflection?.startsWith("Ivy"), st.reflection)],
+    ["What this may suggest", Sparkles, st.supported_interpretations?.map((x) => `${x.claim} (based on: ${x.evidence})`)],
+    ...(checked ? [] : ([
+      ["Facts listed earlier (not checked)", Check, st.confirmed_facts],
+      ["College connection", Landmark, st.college_connection],
+      ["Future goals connection", Puzzle, st.future_goals_connection],
+    ] as Block[])),
   ];
-  const missing = asList(st.missing_information);
+  const needed: Block[] = [
+    ["Missing details & follow-up questions", Puzzle, asList(st.missing_information)],
+    ["Reflection", RefreshCw, when(checked && !st.reflection_confirmed && !st.reflection?.startsWith("Ivy"), st.reflection)],
+    ["College connection", Landmark, when(checked && !st.college_confirmed, st.college_connection)],
+    ["College research still needed", Landmark, st.college_research_needed],
+    ["Future goals", Puzzle, when(checked && !st.future_confirmed, st.future_goals_connection)],
+  ];
+  const groups: [string, string, string, Block[]][] = [
+    ["Confirmed: what you told us", "Taken from your own words.", "", confirmed],
+    ["Ivy\u2019s interpretation: confirm or correct", "Suggestions, not facts. Keep only what is true for you.", "border-dashed", suggested],
+    ["Information still needed", "Answering these will make the essay stronger.", "border-clay/30 bg-clay-soft/50", needed],
+  ];
 
   return (
     <section className="mx-auto max-w-3xl px-5 py-12">
       <h2 className="font-serif text-3xl font-medium">Your essay strategy</h2>
       <div className="card mt-6 border-pine/30 bg-pine-soft/60 p-6">
-        <p className="label !text-pine flex items-center gap-2"><BookOpen size={14} /> Strongest personal story</p>
+        <p className="label !text-pine flex items-center gap-2"><BookOpen size={14} /> Strongest personal story (Ivy&rsquo;s summary)</p>
         <p className="font-serif text-xl leading-snug">{st.strongest_story || "—"}</p>
-        {st.story_depth && (
+        {checked && st.story_depth && (
           <p className="mt-3 text-sm">
             <span className={`mr-2 rounded-full px-2 py-0.5 text-[11px] font-semibold ${st.story_depth.level === "established" ? "bg-pine text-white" : "border border-clay/50 bg-white text-clay"}`}>
               Depth: {st.story_depth.level === "established" ? "established" : st.story_depth.level === "developing" ? "still developing" : "thin"}
@@ -45,35 +76,28 @@ export function StrategyView({ session, onNext, onBack }: { session: SessionData
           </p>
         )}
       </div>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
-        <div className="card p-5">
-          <p className="label flex items-center gap-2"><Check size={14} /> What you told us (facts)</p>
-          {(st.confirmed_facts?.length ?? 0) > 0
-            ? <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">{st.confirmed_facts!.map((x, i) => <li key={i}>{x}</li>)}</ul>
-            : <p className="text-sm text-muted">—</p>}
-        </div>
-        <div className="card p-5">
-          <p className="label flex items-center gap-2"><Sparkles size={14} /> What this may suggest (not confirmed)</p>
-          {(st.supported_interpretations?.length ?? 0) > 0
-            ? <ul className="space-y-2 text-sm leading-relaxed">{st.supported_interpretations!.map((x, i) => <li key={i}>{x.claim}<span className="block text-xs italic text-muted">Based on: {x.evidence}</span></li>)}</ul>
-            : <p className="text-sm text-muted">Nothing supported yet.</p>}
-          <p className="mt-3 text-xs text-muted">Only keep these if they are true for you.</p>
-        </div>
-      </div>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
-        {blocks.map(([t, I, v]) => (
-          <div key={t} className="card p-5">
-            <p className="label flex items-center gap-2"><I size={14} /> {t}</p>
-            {Array.isArray(v) ? (
-              <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">{v.map((x, i) => <li key={i}>{x}</li>)}</ul>
-            ) : <p className="text-sm leading-relaxed">{v || "—"}</p>}
+      {checked && session.strategy_stale && <p className="mt-4 rounded-xl bg-clay-soft px-4 py-2 text-sm text-clay">You have added or changed information since this strategy was made. Press Regenerate to include it.</p>}
+      {!checked && <p className="mt-4 rounded-xl bg-clay-soft px-4 py-2 text-sm text-clay">This strategy was made before an update. Press Regenerate to rebuild it from your latest answers.</p>}
+      {groups.map(([title, note, tone, items]) => {
+        const shown = items.filter((b) => !!b[2]?.length);
+        return (
+          <div key={title} className="mt-8">
+            <h3 className="font-serif text-xl font-medium">{title}</h3>
+            <p className="text-xs text-muted">{note}</p>
+            {!shown.length && <p className="mt-2 text-sm text-muted">{items === needed ? "Nothing major missing." : "Nothing here yet."}</p>}
+            <div className="mt-3 grid gap-4 md:grid-cols-2">
+              {shown.map(([t, I, v]) => (
+                <div key={t} className={`card p-5 ${tone}`}>
+                  <p className="label flex items-center gap-2"><I size={14} /> {t}</p>
+                  {Array.isArray(v)
+                    ? <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">{v.map((x, i) => <li key={i}>{x}</li>)}</ul>
+                    : <p className="text-sm leading-relaxed">{v}</p>}
+                </div>
+              ))}
+            </div>
           </div>
-        ))}
-        <div className="card border-clay/30 bg-clay-soft/50 p-5">
-          <p className="label !text-clay">Missing information</p>
-          {missing.length ? <ul className="list-disc space-y-1 pl-5 text-sm">{missing.map((x, i) => <li key={i}>{x}</li>)}</ul> : <p className="flex items-center gap-1.5 text-sm"><Check size={15} className="text-pine" /> Nothing major missing.</p>}
-        </div>
-      </div>
+        );
+      })}
       <Err msg={err} />
       <div className="mt-6 flex flex-wrap justify-between gap-3">
         <button className="btn-ghost" onClick={onBack}>Edit answers</button>
@@ -149,6 +173,7 @@ export function OutlineView({ session, initial, onBack, onDelete }: { session: S
               {o.sections.map((x, i) => (
                 <div key={i}>
                   <p className="font-semibold">{x.title}: {x.words} words</p>
+                  {x.purpose && <p className="mt-1 text-xs text-muted">Purpose: {x.purpose}</p>}
                   <p className="mt-1 text-ink/80">{x.discuss}</p>
                   {(x.details?.length ?? 0) > 0 && <ul className="mt-1 list-disc space-y-0.5 pl-5 text-ink/70">{x.details.map((d, j) => <li key={j}>{d}</li>)}</ul>}
                   {(x.to_gather?.length ?? 0) > 0 && (
@@ -192,6 +217,7 @@ export function OutlineView({ session, initial, onBack, onDelete }: { session: S
                 <input type="number" min={0} className="field !w-20 !px-2 !py-1.5 text-center" value={s.words} onChange={(e) => upd(i, { words: Number(e.target.value) || 0 })} /> words
               </label>
             </div>
+            {s.purpose && <p className="mt-3 text-sm text-muted">Purpose: {s.purpose}</p>}
             <label className="label mt-4">What to discuss</label>
             <textarea className="field min-h-[70px]" value={s.discuss} onChange={(e) => upd(i, { discuss: e.target.value })} />
             {(s.details?.length ?? 0) > 0 && (
