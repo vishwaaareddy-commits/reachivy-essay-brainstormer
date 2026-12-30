@@ -1,6 +1,7 @@
 """Realtime voice relay: browser <-> FastAPI <-> OpenRouter Realtime (alpha) WebSocket.
 
-Browser -> server: binary frames = mic audio (PCM16 mono 24 kHz); JSON text frames: {"type":"text","text":...} | {"type":"end"}.
+Browser -> server: binary frames = mic audio (PCM16 mono 24 kHz); JSON text frames: {"type":"text","text":...} |
+{"type":"focus","text":...} (a tapped idea chip) | {"type":"commit"} | {"type":"end"}.
 Server -> browser: binary frames = coach audio (PCM16 24 kHz); JSON: ready, activity, clear, student_pending,
 student_final, student_drop, coach, error, limit, closed.
 
@@ -25,7 +26,7 @@ import httpx
 import websockets
 from fastapi import HTTPException, WebSocket
 
-from . import ai, config
+from . import ai, config, interview
 from .db import BSession, Message, SessionLocal
 
 log = logging.getLogger("voice")
@@ -191,7 +192,8 @@ async def handle(ws: WebSocket) -> None:
 
     tag = sid[:6]
     st = {"ready": False, "seg": None, "coach": "", "coach_saved": False, "frames": 0, "bytes": 0, "peak": 0,
-          "win_frames": 0, "audio_out": 0, "resp_audio": 0, "seen": {}}
+          "win_frames": 0, "audio_out": 0, "resp_audio": 0, "seen": {},
+          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False}
     log.info("%s relay: client connected, upstream open (model=%s, stt=%s)", tag, config.OPENROUTER_REALTIME_MODEL, config.OPENROUTER_STT_MODEL)
     prebuf: deque = deque(maxlen=750)  # last ~30 s of mic audio (40 ms chunks); the last 400 ms lead-in each turn
     transcribing: set = set()
@@ -205,15 +207,44 @@ async def handle(ws: WebSocket) -> None:
     guidance = ai.coach_instructions(s, hist, mid_call=True)  # baseline: update only when this changes
     seq = {"next": 0, "applied": 0}
 
+    async def send_complete():
+        if st["complete_sent"]:
+            return
+        st["complete_sent"] = True
+        await tell(type="complete", reason=st["closing"])
+
+    async def close_out(reason: str, said_by_model: bool):
+        """End the interview: the live coach says a short goodbye (no new question), then the browser moves to analysis.
+        said_by_model: the student asked to finish and the coach is already answering that, so it needs no second goodbye."""
+        if st["closing"]:
+            return
+        st["closing"] = reason
+        await asyncio.to_thread(m.mark_complete, sid, reason)
+        if st["speaking"]:
+            return  # response.done completes it (student request) or sends the goodbye first (app decision)
+        if said_by_model:
+            await send_complete()  # the coach already answered "let's finish"
+        else:
+            await send_goodbye()
+
+    async def send_goodbye():
+        if st["close_sent"]:
+            return
+        st["close_sent"] = True
+        await up_send({"type": "response.create", "response": {"instructions": interview.closing_instructions(st["closing"])}})
+
     async def recheck(n: int):
         """After a student turn: run the backend readiness check and, if the guidance changed, tell the live coach.
         It runs beside the conversation, so Ivy acts on the result from the following turn."""
         nonlocal guidance
         try:
-            fresh = await asyncio.to_thread(m.voice_instructions, sid, hist)
+            status = await asyncio.to_thread(m.voice_status, sid, hist)
+            fresh = status["instructions"]
             if n < seq["applied"]:
                 return  # a later check already finished; never put older guidance back
             seq["applied"] = n
+            if status["stop"]:
+                await close_out(status["stop"], said_by_model=status["stop"] == "student_request")
             if fresh and fresh != guidance:
                 guidance = fresh
                 await up_send({"type": "session.update", "session": {"type": "realtime", "instructions": fresh}})
@@ -253,6 +284,8 @@ async def handle(ws: WebSocket) -> None:
         if text:
             await asyncio.to_thread(_update, mid, text)
             await tell(type="student_final", id=mid, text=text)
+            if interview.wants_to_finish(text):
+                await close_out("student_request", said_by_model=True)
             schedule_recheck()
         else:
             await asyncio.to_thread(_delete, mid)
@@ -267,6 +300,12 @@ async def handle(ws: WebSocket) -> None:
         mid = await asyncio.to_thread(_save, sid, "assistant", text)
         if mid:
             await tell(type="coach", id=mid, text=text)
+
+    async def interrupt():
+        """Stop a reply that is still being spoken before asking for another: the API allows one at a time."""
+        if st["speaking"]:
+            await up_send({"type": "response.cancel"})
+            await tell(type="clear")
 
     async def client_to_up():
         while True:
@@ -307,6 +346,12 @@ async def handle(ws: WebSocket) -> None:
                     log.info("%s manual commit requested (turn audio so far %.1fs)", tag, len(st["seg"]) / (2 * SR))
                     await up_send({"type": "input_audio_buffer.commit"})
                     await up_send({"type": "response.create"})
+                if j.get("type") == "focus" and st["ready"] and not st["closing"]:
+                    idea = str(j.get("text", "")).strip()[:200]
+                    if idea:  # steers the next spoken question only; nothing is saved as the student's words
+                        await interrupt()
+                        await up_send({"type": "response.create",
+                                       "response": {"instructions": guidance + interview.focus_instructions(idea)}})
                 if j.get("type") == "text" and st["ready"]:
                     txt = str(j.get("text", "")).strip()[:4000]
                     if not txt:
@@ -314,9 +359,13 @@ async def handle(ws: WebSocket) -> None:
                     log.info("%s typed text received (%d chars) -> model", tag, len(txt))
                     mid = await asyncio.to_thread(_save, sid, "student", txt)
                     if not mid:
-                        await tell(type="error", message="Conversation length limit reached. Please preview your answers.")
+                        await tell(type="error", message="Conversation length limit reached. Press End interview to continue.")
                         continue
                     await tell(type="student_final", id=mid, text=txt)
+                    await interrupt()
+                    if interview.wants_to_finish(txt):
+                        st["closing"] = "student_request"
+                        await asyncio.to_thread(m.mark_complete, sid, "student_request")
                     await up_send({"type": "conversation.item.create",
                                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": txt}]}})
                     await up_send({"type": "response.create"})
@@ -333,7 +382,10 @@ async def handle(ws: WebSocket) -> None:
                 st["ready"] = True
                 log.info("%s ready: browser told to start streaming mic; coach opening requested", tag)
                 await tell(type="ready")
-                await up_send({"type": "response.create"})  # the coach speaks first (or resumes)
+                # The coach speaks first, or answers what the student last typed. If her question is still waiting for an
+                # answer she stays quiet and listens, rather than asking it (or a different one) on top.
+                if not hist or hist[-1].role != "assistant":
+                    await up_send({"type": "response.create"})
                 schedule_recheck()  # catch up on anything said since the last check (no model call if nothing is new)
             elif t == "response.output_audio.delta":
                 pcm_out = base64.b64decode(e.get("delta", ""))
@@ -364,6 +416,7 @@ async def handle(ws: WebSocket) -> None:
                         transcribing.add(task)
                         task.add_done_callback(transcribing.discard)
             elif t == "response.created":
+                st["speaking"] = True
                 st["coach"], st["coach_saved"], st["resp_audio"] = "", False, 0
                 await tell(type="activity", value="speaking")
             elif t == "response.output_audio_transcript.delta":
@@ -374,9 +427,17 @@ async def handle(ws: WebSocket) -> None:
                 log.info("%s response.done: status=%s, audio sent to browser=%.1fs, transcript=%d chars", tag,
                          (e.get("response") or {}).get("status"), st["resp_audio"] / (2 * SR), len(st["coach"]))
                 await save_coach(st["coach"])  # interrupted replies: keep the part that was spoken
+                st["speaking"] = False
                 await tell(type="response_done")
+                if st["closing"]:
+                    if st["close_sent"] or st["closing"] == "student_request":
+                        await send_complete()  # the goodbye (or the coach's answer to "let's finish") has been spoken
+                    else:
+                        await send_goodbye()
             elif t == "error":
                 err = e.get("error", {})
+                if err.get("code") == "response_cancel_not_active":
+                    continue  # the reply had already finished when we tried to interrupt it
                 log.error("%s upstream ERROR: code=%s message=%s", tag, err.get("code"), str(err.get("message"))[:200])
                 await tell(type="error", message=str(err.get("message", "Voice error"))[:300])
 

@@ -1,10 +1,13 @@
 import hashlib
 import json
+import logging
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,9 +15,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import ai, config, voice
+from fastapi.responses import Response
+
+from . import ai, config, interview, report as reportlib, report_pdf, voice
 from .db import BSession, Message, Outline, SessionLocal, Strategy, init_db
 
+log = logging.getLogger("reachivy.chat")
+if not log.handlers:  # uvicorn does not configure app loggers. Logs timings only, never transcript text.
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s [chat] %(message)s", "%H:%M:%S"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 app = FastAPI(title="ReachIvy Essay Brainstormer API")
 app.add_middleware(
     CORSMiddleware,
@@ -22,6 +34,7 @@ app.add_middleware(
     allow_origin_regex=config.FRONTEND_ORIGIN_REGEX or None,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],  # lets the browser name the downloaded PDF after the student
 )
 
 
@@ -114,6 +127,10 @@ def serialize(s: BSession) -> dict:
         "word_limit": s.word_limit,
         "answers": {k: v for k, v in (s.answers or {}).items() if not k.startswith("_")},
         "readiness": (s.answers or {}).get("_readiness"),
+        "interview": interview.state(s),
+        "analysis": (s.answers or {}).get("_analysis"),
+        "report": (s.answers or {}).get("_report"),
+        "report_stale": bool((s.answers or {}).get("_report") and (s.answers or {})["_report"].get("seen") != _inputs_hash(s)),
         "messages": [{"id": m.id, "role": m.role, "content": m.content} for m in s.messages],
         "strategy": strategy,
         "strategy_stale": bool(strategy and strategy.get("seen") and strategy["seen"] != _inputs_hash(s)),
@@ -166,47 +183,122 @@ def delete_session(sid: str, db: Session = Depends(get_db)):
 def add_message(sid: str, body: MessageIn, db: Session = Depends(get_db)):
     s = load(db, sid)
     if len(s.messages) >= config.MAX_MESSAGES:
-        raise HTTPException(409, "Conversation length limit reached. Please review your answers.")
+        raise HTTPException(409, "Conversation length limit reached. Press End interview to continue.")
     m = Message(session_id=sid, role=body.role, content=body.content.strip())
     db.add(m)
     db.commit()
     return {"id": m.id, "role": m.role, "content": m.content}
 
 
+def set_meta(sid: str, **kv) -> None:
+    """Save internal (underscore) keys in the answers JSON without touching the student's notes."""
+    with SessionLocal() as db, _write_locks[sid]:
+        s = load(db, sid)
+        s.answers = {**(s.answers or {}), **kv}
+        db.commit()
+
+
+def mark_complete(sid: str, reason: str) -> None:
+    """The interview is over: later screens (analysis, report) take it from here. Idempotent."""
+    with SessionLocal() as db:
+        if interview.phase(load(db, sid)) == "interview":
+            set_meta(sid, _phase="analysis", _stop_reason=reason)
+
+
+class ChatIn(BaseModel):
+    focus: str = Field("", max_length=200)  # a tapped suggestion chip: steers Ivy's question, never stored as the student's words
+
+
 @app.post("/api/sessions/{sid}/chat", dependencies=[Depends(rate_limit)])
-def chat(sid: str, db: Session = Depends(get_db)):
-    """Typed-fallback: generate the coach's next turn from stored messages."""
+def chat(sid: str, body: Optional[ChatIn] = None, db: Session = Depends(get_db)):
+    """Typed conversation: generate Ivy's next turn from stored messages (or close the interview)."""
     s = load(db, sid)
     if len(s.messages) >= config.MAX_MESSAGES:
-        raise HTTPException(409, "Conversation length limit reached. Please review your answers.")
-    n_student = sum(1 for m in s.messages if m.role == "student")
-    if config.MOCK_MODE:
-        text = ai.mock_next_question(s, n_student)
-    else:
-        verdict = None
-        if n_student >= MIN_TURNS_TO_ASSESS:
-            try:
-                verdict = _current_readiness(db, s)
-            except Exception:
-                db.rollback()  # the check failing must not stop the conversation
-        offered = any(ai.OFFER_MARK in m.content.lower() for m in s.messages if m.role == "assistant")
-        if ai.verdict_is_ready(s) and not offered:
-            text = ai.OFFER  # said by the server, so it always matches the Review screen
+        raise HTTPException(409, "Conversation length limit reached. Press End interview to continue.")
+    n_student = interview.turns(s)
+    focus = (body.focus if body else "").strip()
+    reason = ((s.answers or {}).get("_stop_reason") or "student_request") if interview.phase(s) != "interview" else None
+    verdict, text, check = None, "", None
+    if not reason and not focus:  # tapping an idea adds no new answer, so there is nothing new to judge
+        if config.MOCK_MODE:
+            reason = interview.stop_reason(s) or ("enough_information" if n_student >= len(ai.MOCK_QUESTIONS) - 1 else None)
         else:
-            hist = [{"role": "user" if m.role == "student" else "assistant", "content": m.content} for m in s.messages]
-            if not hist:
-                hist = [{"role": "user", "content": "Hi, I'm ready to start."}]
+            # Finishing phrase, turn/time limit, or a verdict already saved as ready: close now, no model call.
+            reason = interview.stop_reason(s, ready=ai.verdict_is_ready(s))
+            if not reason and n_student >= MIN_TURNS_TO_ASSESS:
+                # Speed: the readiness check (~5-8 s) runs alongside Ivy's reply (~3 s) instead of before it.
+                check = _pool.submit(_readiness_in_background, sid)
+    if reason:
+        text = interview.closing_message(reason)
+    elif config.MOCK_MODE:
+        text = f"[MOCK] Let's explore \u201c{focus}\u201d. Is there a real moment of yours that connects to it?" if focus else ai.mock_next_question(s, n_student)
+    else:
+        hist = [{"role": "user" if m.role == "student" else "assistant", "content": m.content} for m in s.messages]
+        if not hist:
+            hist = [{"role": "user", "content": "Hi, I'm ready to start."}]
+        try:
+            earlier = [m.content for m in s.messages if m.role == "assistant"]
+            system = ai.coach_instructions(s, started=bool(earlier))
+            if focus:
+                system += interview.focus_instructions(focus)
+                if hist[-1]["role"] == "assistant":  # the model needs a turn to answer; this one is never saved
+                    hist = hist + [{"role": "user", "content": "(The student tapped an idea card. Follow your instructions.)"}]
+            t0 = time.time()
+            text = ai.chat_text(system, hist)
+            retried = ai.repeats_earlier(text, earlier)
+            if retried:  # one retry; a repeated question makes Ivy look like a form
+                text = ai.chat_text(system + "\n\nYour draft repeated a question you already asked. Ask about something different.", hist)
+            timing = f"reply {time.time() - t0:.1f}s{' (incl. retry)' if retried else ''}"
+        except Exception as e:
+            raise HTTPException(502, str(e))
+        if check is not None:
+            t1 = time.time()
+            # Give the check a short grace period after the reply. If it says "ready", the interview closes now and the
+            # drafted question is never shown; if it is still running, it finishes in the background and saves its
+            # verdict, which the next turn uses.
             try:
-                started = any(m.role == "assistant" for m in s.messages)
-                text = ai.chat_text(ai.coach_instructions(s, started=started), hist)
-            except Exception as e:
-                raise HTTPException(502, str(e))
-            if not ai.verdict_is_ready(s) and "enough information" in text.lower():
-                text = (verdict or {}).get("next_question") or "Can you tell me about one specific moment in that experience, and what you did?"
+                verdict = check.result(timeout=READINESS_GRACE_S)
+            except Exception:
+                verdict = None
+            db.refresh(s)
+            reason = interview.stop_reason(s, ready=ai.verdict_is_ready(s))
+            if reason:
+                text = interview.closing_message(reason)
+            timing += f", then waited {time.time() - t1:.1f}s for readiness ({'done' if verdict else 'still running'})"
+        log.info("chat %s turn %d: %s", sid[:6], n_student, timing)
+        if not reason and "enough information" in text.lower():
+            text = (verdict or {}).get("next_question") or "Can you tell me about one specific moment from that experience, and what you did?"
     m = Message(session_id=sid, role="assistant", content=text)
     db.add(m)
     db.commit()
-    return {"id": m.id, "role": "assistant", "content": text}
+    if reason:
+        mark_complete(sid, reason)
+    return {"id": m.id, "role": "assistant", "content": text, "complete": bool(reason), "reason": reason or None}
+
+
+class FinishIn(BaseModel):
+    reason: str = Field("student_request", pattern="^(student_request|enough_information|turn_limit|time_limit)$")
+
+
+@app.post("/api/sessions/{sid}/interview/finish")
+def finish_interview(sid: str, body: Optional[FinishIn] = None, db: Session = Depends(get_db)):
+    """The student ends the interview themselves (button, 'let's finish', or the voice relay saying so)."""
+    s = load(db, sid)
+    if not interview.student_msgs(s):
+        raise HTTPException(400, "Share at least one answer with Ivy first.")
+    mark_complete(sid, (body.reason if body else "student_request"))
+    db.refresh(s)
+    return serialize(s)
+
+
+@app.post("/api/sessions/{sid}/suggest", dependencies=[Depends(rate_limit)])
+def suggest(sid: str, db: Session = Depends(get_db)):
+    """Possible themes/angles for the student's latest answer, based only on what they said. Never saved as facts."""
+    s = load(db, sid)
+    try:
+        return interview.make_suggestions(s, config.MOCK_MODE)
+    except Exception as e:
+        raise HTTPException(502, str(e))
 
 
 @app.websocket("/api/voice/ws")
@@ -368,8 +460,8 @@ def _gate(areas: List[dict]) -> dict:
     # Reflection: a stated lesson OR a described change is enough.
     by["learned"]["required"] = by["perspective"]["status"] != "ready"
     by["perspective"]["required"] = False
-    # College: the student must have said something real; missing research is flagged in the report instead.
-    by["college"]["required"] = by["college"]["status"] == "missing"
+    # College is collected in a separate short step after the interview, so it never blocks the story interview.
+    by["college"]["required"] = False
     blockers = sorted((a for a in areas if a["required"] and a["status"] != "ready"), key=lambda a: a["priority"])
     return {
         "ready": not blockers,
@@ -431,7 +523,18 @@ def _assess_readiness(s: BSession, previous: Optional[dict] = None) -> dict:
 
 
 MIN_TURNS_TO_ASSESS = 3  # fewer student turns than this are never offered as enough in chat or voice
+READINESS_GRACE_S = 1.5  # after Ivy's reply is ready, how long a typed turn still waits for the parallel readiness check
 _readiness_locks: Dict[str, threading.Lock] = defaultdict(threading.Lock)
+_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="readiness")
+
+
+def _readiness_in_background(sid: str) -> Optional[dict]:
+    """The readiness check on its own database session, so it can run while Ivy's reply is generated. Saves its verdict."""
+    try:
+        with SessionLocal() as db:
+            return _current_readiness(db, load(db, sid))
+    except Exception:
+        return None  # the check failing must not stop the conversation
 
 
 def _current_readiness(db: Session, s: BSession) -> dict:
@@ -456,16 +559,26 @@ def _current_readiness(db: Session, s: BSession) -> dict:
         return result
 
 
-def voice_instructions(sid: str, history) -> Optional[str]:
-    """Fresh coach instructions for a live call, after re-checking the evidence. None if it is too early."""
+def voice_status(sid: str, history) -> dict:
+    """After a student turn in a live call: fresh coach instructions (None if too early) and, if the interview should end, why."""
     with SessionLocal() as db:
         s = load(db, sid)
-        if sum(1 for m in s.messages if m.role == "student" and m.content != "\u2026") < MIN_TURNS_TO_ASSESS:
-            return None
-        _current_readiness(db, s)
-        return ai.coach_instructions(s, history, mid_call=True)
+        if interview.phase(s) != "interview":
+            return {"instructions": None, "stop": (s.answers or {}).get("_stop_reason") or "student_request"}
+        n = interview.turns(s)
+        if n < MIN_TURNS_TO_ASSESS:
+            return {"instructions": None, "stop": interview.stop_reason(s)}
+        try:
+            _current_readiness(db, s)
+        except Exception:
+            db.rollback()  # a failed check must not end or break the call
+        db.refresh(s)
+        stop = interview.stop_reason(s, ready=ai.verdict_is_ready(s))
+        return {"instructions": ai.coach_instructions(s, history, mid_call=True), "stop": stop}
 
 
+def voice_instructions(sid: str, history) -> Optional[str]:
+    return voice_status(sid, history)["instructions"]
 
 
 @app.post("/api/sessions/{sid}/readiness", dependencies=[Depends(rate_limit)])
@@ -804,3 +917,198 @@ def edit_outline(sid: str, body: OutlineEdit, db: Session = Depends(get_db)):
         s.outline = Outline(session_id=sid, data=data)
     db.commit()
     return data
+
+
+# ---------- interview analysis (Stage B) ----------
+class AnalysisIn(BaseModel):
+    clarification_question: str = Field("", max_length=600)
+    clarification_answer: str = Field("", max_length=4000)
+
+
+CRITICAL_AREAS = ("experience", "challenge", "character")  # university and future goals have their own short step
+
+
+def _clarification(verdict: Optional[dict]) -> str:
+    """The one question worth asking before the report, or ''. Only a missing core of the story qualifies."""
+    for a in sorted((verdict or {}).get("areas", []), key=lambda a: a.get("priority", 99)):
+        if a.get("key") in CRITICAL_AREAS and a.get("required") and a.get("status") == "missing":
+            return a.get("next_question") or f"Can you tell me a bit more about: {a.get('label', 'your experience').lower()}?"
+    return ""
+
+
+@app.post("/api/sessions/{sid}/analysis", dependencies=[Depends(rate_limit)])
+def analysis(sid: str, body: Optional[AnalysisIn] = None, db: Session = Depends(get_db)):
+    """Analyse the finished interview: notes, summary, strongest theme, gaps. Safe to repeat."""
+    s = load(db, sid)
+    if body and body.clarification_answer.strip():
+        q = body.clarification_question.strip()
+        if q:
+            db.add(Message(session_id=sid, role="assistant", content=q[:4000]))
+        db.add(Message(session_id=sid, role="student", content=body.clarification_answer.strip()[:4000]))
+        db.commit()
+        db.refresh(s)
+    if not interview.student_msgs(s):
+        raise HTTPException(400, "No student responses yet.")
+    mark_complete(sid, "student_request")  # a no-op if the interview already ended on its own
+    extract_answers(sid, db)  # reuses the existing extraction; the student's own edits always win
+    db.refresh(s)
+    verdict = None
+    if not config.MOCK_MODE:
+        try:
+            verdict = _current_readiness(db, s)
+        except Exception:
+            db.rollback()
+        db.refresh(s)
+    prev = (s.answers or {}).get("_analysis") or {}
+    asked = int(prev.get("clarifications", 0)) + (1 if body and body.clarification_answer.strip() else 0)
+    if config.MOCK_MODE:
+        data = reportlib.mock_analysis(s.answers or {})
+    else:
+        try:
+            raw = ai.chat_json(reportlib.ANALYSIS_PROMPT, _context(s))
+        except Exception as e:
+            raise HTTPException(502, str(e))
+        data = reportlib.build_analysis(raw, _student_sources(s))
+    data["clarifications"] = asked
+    data["clarification"] = "" if asked >= 1 else _clarification(verdict)  # at most one, and never again once answered
+    # "What still needs clarifying": the assessor's open gaps (college has its own box on the same screen).
+    data["missing"] = [a["gap"] for a in (verdict or {}).get("areas", []) if a.get("status") != "ready" and a.get("gap") and a.get("key") != "college"][:5]
+    data["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    set_meta(sid, _analysis=data)
+    db.refresh(s)
+    return serialize(s)
+
+
+# ---------- essay strategy report (Stage C) ----------
+def _report_titles():
+    return [t for t, _ in config.SECTIONS]
+
+
+@app.post("/api/sessions/{sid}/report", dependencies=[Depends(rate_limit)])
+def make_report(sid: str, db: Session = Depends(get_db)):
+    """Generate (or regenerate) the report from the interview. Builds on the grounded strategy; stored with the session."""
+    s = load(db, sid)
+    if not interview.student_msgs(s):
+        raise HTTPException(400, "No student responses yet.")
+    if not any((v or "").strip() for k, v in (s.answers or {}).items() if not k.startswith("_")):
+        extract_answers(sid, db)
+        db.refresh(s)
+    strategy = s.strategy.data if s.strategy else None
+    if not strategy or strategy.get("seen") != _inputs_hash(s):
+        strategy = make_strategy(sid, db)  # reuse the existing strategy builder (grounding, readiness gaps)
+        db.refresh(s)
+    titles, words = _report_titles(), allocate(s.word_limit)
+    seen, sid_strategy = _inputs_hash(s), strategy.get("id")
+    if config.MOCK_MODE:
+        data = reportlib.mock_report(s, titles, words, seen, sid_strategy)
+    else:
+        user = (_context(s) + "\n\nStrategy built earlier (items marked as inference are not facts): "
+                + json.dumps({k: v for k, v in strategy.items() if k not in ("id", "seen")}, ensure_ascii=False))
+        try:
+            raw = ai.chat_json(reportlib.REPORT_PROMPT + reportlib.sections_instruction(titles, words), user)
+        except Exception as e:
+            raise HTTPException(502, str(e))
+        data = reportlib.build_report(raw, s, _student_sources(s), titles, words, seen, sid_strategy)
+    assert data["total_words"] == s.word_limit
+    set_meta(sid, _report=data, _phase="report")
+    db.refresh(s)
+    return serialize(s)
+
+
+Line = Annotated[str, Field(max_length=2000)]  # one bullet of the report
+Lines = Annotated[List[Line], Field(max_length=12)]
+
+
+class ReportSectionIn(BaseModel):
+    title: str = Field("", max_length=120)
+    words: int = Field(..., ge=1, le=2000)
+    guidance: str = Field("", max_length=3000)
+    details: Lines = Field(default_factory=list)
+    to_gather: Lines = Field(default_factory=list)
+
+
+class ThemeIn(BaseModel):
+    title: str = Field("", max_length=200)
+    description: str = Field("", max_length=1500)
+    strength: str = Field("promising", max_length=40)
+
+
+class RecommendedIn(BaseModel):
+    theme: str = Field("", max_length=500)
+    why: str = Field("", max_length=2000)
+    story: str = Field("", max_length=2000)
+    message: str = Field("", max_length=1000)
+
+
+class DirectionIn(BaseModel):
+    opening: str = Field("", max_length=2000)
+    narrative: str = Field("", max_length=2000)
+    key_message: str = Field("", max_length=2000)
+    college_connection: str = Field("", max_length=2000)
+    closing: str = Field("", max_length=2000)
+
+
+class ReportEdit(BaseModel):
+    summary: str = Field("", max_length=3000)
+    experiences: Lines = Field(default_factory=list)
+    lessons: Lines = Field(default_factory=list)
+    turning_points: Lines = Field(default_factory=list)
+    traits: Lines = Field(default_factory=list)
+    values: Lines = Field(default_factory=list)
+    skills: Lines = Field(default_factory=list)
+    perspectives: Lines = Field(default_factory=list)
+    themes: List[ThemeIn] = Field(default_factory=list, max_length=8)
+    recommended: RecommendedIn = Field(default_factory=RecommendedIn)
+    direction: DirectionIn = Field(default_factory=DirectionIn)
+    missing: Lines = Field(default_factory=list)
+    improvements: Lines = Field(default_factory=list)
+    structure: List[ReportSectionIn] = Field(..., min_length=5, max_length=5)
+    recommendations: Lines = Field(default_factory=list)
+
+
+def _stored_report(s: BSession) -> dict:
+    r = (s.answers or {}).get("_report")
+    if not r:
+        raise HTTPException(404, "No report yet. Generate it first.")
+    return r
+
+
+@app.get("/api/sessions/{sid}/report")
+def get_report(sid: str, db: Session = Depends(get_db)):
+    return _stored_report(load(db, sid))
+
+
+@app.put("/api/sessions/{sid}/report")
+def edit_report(sid: str, body: ReportEdit, db: Session = Depends(get_db)):
+    """Student edits to the report. Section words must still total the word limit. Edits survive refreshes and are what the PDF shows."""
+    s = load(db, sid)
+    old = _stored_report(s)
+    total = sum(x.words for x in body.structure)
+    if total != s.word_limit:
+        raise HTTPException(422, f"Word allocations total {total}; they must total {s.word_limit}.")
+    clean = lambda xs: [x.strip() for x in xs if x.strip()]
+    sent = body.model_dump(exclude_unset=True)  # anything the client does not send keeps its stored value
+    new = {**old, **sent, "total_words": total, "edited": True}
+    new["structure"] = [{**x.model_dump(), "details": clean(x.details), "to_gather": clean(x.to_gather)} for x in body.structure]
+    if "themes" in sent:
+        new["themes"] = [x.model_dump() for x in body.themes if x.title.strip()]
+    for k in ("recommended", "direction"):
+        if k in sent:
+            new[k] = {**(old.get(k) or {}), **sent[k]}
+    for k in ("experiences", "lessons", "turning_points", "traits", "values", "skills", "perspectives", "missing", "improvements", "recommendations"):
+        new[k] = clean(new.get(k) or [])
+    new["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    set_meta(sid, _report=new)
+    return new
+
+
+@app.get("/api/sessions/{sid}/report.pdf")
+def report_pdf_download(sid: str, db: Session = Depends(get_db)):
+    """The stored report (including the student's edits) rendered as a real text PDF."""
+    r = _stored_report(load(db, sid))
+    try:
+        pdf = report_pdf.render(r)
+    except Exception as e:
+        raise HTTPException(500, f"Could not build the PDF: {type(e).__name__}")
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": report_pdf.disposition(r), "Cache-Control": "no-store"})

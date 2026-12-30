@@ -34,13 +34,15 @@ registerProcessor("pcm-down", Down);
  * The browser never sees an API key. The server saves every transcript line (spoken or typed) to the session
  * and echoes it back here; this hook only displays it. Typed-only mode does not use this hook's socket at all.
  */
-export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
+export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onComplete?: (reason: string) => void) {
+  const completeRef = useRef(onComplete);
+  completeRef.current = onComplete;
   const [status, setStatus] = useState<VoiceStatus>("idle");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [muted, setMuted] = useState(false);
   const [level, setLevel] = useState(0);
-  const [activity, setActivity] = useState<"idle" | "listening" | "speaking">("idle");
+  const [activity, setActivity] = useState<"idle" | "listening" | "thinking" | "speaking">("idle");
   const ws = useRef<WebSocket | null>(null);
   const ctx = useRef<AudioContext | null>(null);
   const mic = useRef<MediaStream | null>(null);
@@ -53,6 +55,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
   const resolveClosed = useRef<(() => void) | null>(null);
   const stats = useRef({ frames: 0, peak: 0, rxBytes: 0, win: 0 });
   const timers = useRef<ReturnType<typeof setInterval>[]>([]);
+  const ending = useRef(false); // the student (or the app) ended the call, so a close is expected
 
   const stopPlayback = useCallback(() => {
     sources.current.forEach((s) => { try { s.onended = null; s.stop(); } catch {} });
@@ -92,6 +95,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
 
   const stop = useCallback((why?: string) => {
     const sock = ws.current;
+    ending.current = true;
     teardownAudio();
     setMuted(false); mutedRef.current = false;
     if (why) setNotice(why);
@@ -107,7 +111,11 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
 
   const start = useCallback(async () => {
     setError(""); setNotice(""); setStatus("connecting"); setMuted(false); mutedRef.current = false;
+    ending.current = false;
     try {
+      // Browsers only expose the microphone on https or localhost (e.g. not on http://192.168.x.x from a phone).
+      if (!window.isSecureContext)
+        throw new Error("Voice needs a secure page: open the app on localhost or over https. You can continue by typing.");
       if (!navigator.mediaDevices?.getUserMedia || typeof AudioWorkletNode === "undefined")
         throw new Error("This browser does not support live voice. Use Chrome or Edge, or continue by typing.");
       try {
@@ -121,6 +129,8 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
             ? "Microphone access was blocked. Allow it in the browser's address bar and press Reconnect, or continue by typing."
             : n === "NotFoundError"
             ? "No microphone was found. Plug one in and press Reconnect, or continue by typing."
+            : n === "NotReadableError"
+            ? "The microphone is being used by another app (for example a video call). Close it and press Reconnect, or continue by typing."
             : "Could not open the microphone. You can continue by typing."
         );
       }
@@ -181,7 +191,11 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
               }, 5000));
             }
             break;
-          case "activity": if (e.value === "listening") setActivity("listening"); else setActivity((a) => (a === "listening" ? "idle" : a)); break;
+          case "activity": // "idle" = the student stopped talking; Ivy is now working out what to say
+            if (e.value === "listening") setActivity("listening");
+            else if (e.value === "idle") setActivity((a) => (a === "listening" ? "thinking" : a));
+            break;
+          case "response_done": setActivity((a) => (a === "thinking" ? "idle" : a)); break;
           case "clear": dbg("speech detected: dropping queued coach audio"); stopPlayback(); break;
           case "notice": setNotice(e.message || ""); break;
           case "mic_silent":
@@ -192,6 +206,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
           case "student_final": onMessage({ id: e.id, role: "student", content: e.text }); break;
           case "student_drop": onMessage({ id: e.id, role: "student", content: "" }); break;
           case "coach": dbg("coach line received"); onMessage({ id: e.id, role: "assistant", content: e.text }); break;
+          case "complete": dbg("server says the interview is complete:", e.reason); completeRef.current?.(e.reason || "enough_information"); break;
           case "limit": stop("The voice time limit was reached. Press Reconnect to continue, or type."); break;
           case "error": dbg("server error:", e.message); setError(e.message || "Voice error"); break;
           case "closed": resolveClosed.current?.(); break;
@@ -205,6 +220,8 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
         teardownAudio();
         setStatus((s) => (s === "connecting" ? "error" : s === "live" ? "ended" : s));
         if (!gotReady) setError((m) => m || "The voice connection could not be started.");
+        else if (!ending.current) // dropped by the network or the server, not by the student
+          setNotice((m) => m || "The voice connection was lost. Everything said so far is saved: press Reconnect, or keep typing.");
         ws.current = null;
       };
     } catch (e: any) {
@@ -227,6 +244,15 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
   const sendText = useCallback((text: string) => {
     if (ws.current?.readyState !== 1 || !live.current) return false;
     ws.current.send(JSON.stringify({ type: "text", text }));
+    setActivity("thinking");
+    return true;
+  }, []);
+
+  /** A tapped suggestion chip: steers Ivy's next spoken question without being recorded as the student's words. */
+  const sendFocus = useCallback((text: string) => {
+    if (ws.current?.readyState !== 1 || !live.current) return false;
+    ws.current.send(JSON.stringify({ type: "focus", text }));
+    setActivity("thinking");
     return true;
   }, []);
 
@@ -241,5 +267,5 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void) {
   /** Resolves once the server has saved the last transcript lines (call after stop(), before extraction). */
   const flush = useCallback(async () => { await closing.current; }, []);
 
-  return { status, error, notice, muted, activity, level, start, stop, toggleMute, sendText, commitTurn, flush };
+  return { status, error, notice, muted, activity, level, start, stop, toggleMute, sendText, sendFocus, commitTurn, flush };
 }

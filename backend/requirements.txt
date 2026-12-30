@@ -6,3 +6,5 @@ pydantic>=2
 httpx
 python-dotenv
 websockets>=14
+reportlab>=4
+uharfbuzz>=0.40  # PDF: shapes Devanagari and other complex scripts (ReportLab uses it when installed)

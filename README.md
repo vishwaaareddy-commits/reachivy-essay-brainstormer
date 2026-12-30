@@ -1,52 +1,67 @@
 # ReachIvy Essay Brainstormer
 
-Voice-based AI brainstorming for college essays. A student talks with an AI coach (OpenAI Realtime over WebRTC), reviews what was learned, then gets an essay strategy and a word-allocated outline (default 350 words). It produces a plan, not a finished essay.
+Ivy, an AI brainstorming coach for high-school students. She interviews the student by voice or text, shows what she understood, and turns it into an editable essay strategy report (default 350 words) with a designed PDF. It produces a plan, never a finished essay.
+
+**Flow:** 1. Student details -> 2. Interview with Ivy -> 3. Analysis -> 4. Strategy report
 
 **Stack:** Next.js (App Router, TS, Tailwind, Lucide) · FastAPI · SQLAlchemy · PostgreSQL (Docker) · OpenAI.
 
 ## Run it (Windows)
 
 ```
-copy .env.example backend\.env      # then put your OPENAI_API_KEY in backend\.env
+copy .env.example backend\.env      # then put your OPENROUTER_API_KEY in backend\.env
 npm run setup                       # starts Postgres, creates venv, installs deps (once)
 npm run dev                         # backend :8000 + frontend :3000
 ```
 Open http://localhost:3000. Or run separately: `npm run db`, `npm run backend`, `npm run frontend`.
+
+- `npm run backend` runs without auto-reload (uvicorn's `--reload` can hang on Windows and leave the API offline).
+  Use `npm run backend:watch` for auto-reload while editing backend code.
+- The app calls the API on port 8000 of the same host it was opened from (localhost, 127.0.0.1, ...), unless
+  `NEXT_PUBLIC_API_URL` is set. To open it from another device on your network, run `npm run dev:lan` (the backend
+  then listens on all network interfaces) and browse to `http://<this-computer's-IP>:3000`.
+- If the page says it cannot reach the server, it names both addresses and retries by itself every few seconds.
 Postgres is exposed on host port **5434** (to avoid clashing with a local Postgres on 5432). Tables are created automatically on backend start.
 
 ## Environment (backend/.env)
 | Variable | Purpose |
 |---|---|
-| `OPENAI_API_KEY` | Required for voice, AI follow-ups, extraction, strategy, outline. Server-side only. |
+| `OPENROUTER_API_KEY` | Text AI, voice and speech-to-text. Server-side only. |
+| `OPENROUTER_TEXT_MODEL`, `OPENROUTER_REALTIME_MODEL`, `OPENROUTER_STT_MODEL` | Model choices (defaults in `.env.example`). |
 | `DATABASE_URL` | Default matches docker-compose. |
-| `OPENAI_REALTIME_MODEL` | Voice model (default `gpt-realtime-2.1`). |
-| `OPENAI_TRANSCRIBE_MODEL` | Input transcription (default `gpt-transcribe`). |
-| `OPENAI_TEXT_MODEL` | Text model for strategy/outline/extraction/typed chat (default `gpt-6-luna`; called via the Responses API). |
+| `OPENAI_API_KEY` | Optional text fallback only. |
 | `MAX_MESSAGES_PER_SESSION`, `AI_REQUESTS_PER_MINUTE` | Cost limits. |
 
-Model IDs `gpt-realtime-2.1`, `gpt-transcribe` and `gpt-6-luna` were checked against the OpenAI models catalog. **They have not been exercised with a live key.** Original note: model IDs were taken from OpenAI's models page at build time and not exercised with a live key.** If a call fails with "model not found", change the ID in `.env` — nothing is hardcoded.
-Frontend: `frontend/.env.local` → `NEXT_PUBLIC_API_URL=http://localhost:8000`.
+Frontend: `frontend/.env.local` -> `NEXT_PUBLIC_API_URL` (defaults to `http://localhost:8000`).
+
+## How the interview works
+- Chat and voice share one stored history. Switching between them keeps everything said.
+- Ivy asks one question at a time. The server ends the interview when there is enough (after 4+ answers), at 9 answers, at about 9 minutes, or when the student asks ("let's finish" as its own sentence; the same words inside a story do not count).
+- Idea chips steer Ivy's next question. They are never stored as something the student said.
 
 ## How voice works
 1. The browser opens `ws://localhost:8000/api/voice/ws?session_id=...` (our backend; origin-checked and rate-limited).
-2. The backend opens `wss://openrouter.ai/api/alpha/realtime?model=openai/gpt-realtime-2.1` with the key (server-side only), primes the coach with the stored typed and spoken history, and relays audio both ways (PCM16, 24 kHz).
-3. The coach's transcript comes from the model's own events. `gpt-realtime-2.1` rejects input transcription, so the relay captures each student turn's audio and transcribes it with OpenRouter speech-to-text (`OPENROUTER_STT_MODEL`). Lines are saved server-side in order and echoed to the browser.
-4. Typed text during a call goes through the same socket. Typed-only mode never opens it.
+2. The backend opens the OpenRouter Realtime (alpha) WebSocket with the key (server-side only), primes Ivy with the stored history, and relays audio both ways (PCM16, 24 kHz).
+3. `gpt-realtime-2.1` rejects input transcription, so each student turn is transcribed with OpenRouter speech-to-text (`OPENROUTER_STT_MODEL`). Lines are saved server-side in order and echoed to the browser.
 
-Limits: 10 min UI timer, `VOICE_MAX_SECONDS` hard cap (default 20 min), 12 voice starts/hour/IP, 6 per session. OpenRouter alpha: 30 min sessions, 5 concurrent, ~$0.50 balance hold per session. The alpha API can change without notice.
+Limits: `VOICE_MAX_SECONDS` hard cap (default 20 min), 12 voice starts/hour/IP, 6 per session. The alpha API can change without notice.
 
 ## API
-`POST /api/sessions` · `GET|DELETE /api/sessions/{id}` · `POST /api/sessions/{id}/messages` · `POST /api/sessions/{id}/chat` (typed-fallback coach turn) · `POST /api/voice/session` · `PATCH /api/sessions/{id}/answers` · `POST /api/sessions/{id}/extract` · `POST /api/sessions/{id}/strategy` · `POST|PUT /api/sessions/{id}/outline`
+`POST /api/sessions` · `GET|DELETE /api/sessions/{id}` · `POST .../messages` · `POST .../chat` (body `{"focus": ...}` for an idea chip) · `POST .../suggest` · `POST .../interview/finish` · `POST .../analysis` · `PATCH .../answers` · `POST|GET|PUT .../report` · `GET .../report.pdf` · `WS /api/voice/ws`
 
-Outline word allocations are computed server-side (45/90/75/90/50 for 350, scaled otherwise) and always sum to the word limit; edits that don't sum are rejected.
+Word budgets follow the student's story, are forced server-side to total exactly the word limit (each section 10-35%), and edits that do not total it are rejected.
 
-## Typed mode
-"Type instead of speaking" runs the same conversation as text. Typed and spoken turns share one stored history; a new voice call is primed with it, and typed text sent during a live call goes into the voice session.
+## Tests
+```
+cd backend && .venv\Scripts\python -m unittest discover tests      # fake model, throwaway SQLite, no network
+cd backend && .venv\Scripts\python tests/live_eval.py              # real text model, costs a few API calls
+cd frontend && npx tsc --noEmit && npm run build                    # stop `npm run dev` before building
+```
 
 ## Mock mode
-Without an API key the backend runs in clearly bannered **MOCK MODE**: scripted questions, no voice, placeholder strategy/outline text. It exists only so the flow can be clicked through.
+Without an API key the backend runs in clearly bannered **MOCK MODE**: scripted questions, no voice, placeholder analysis and report text.
 
 ## Limitations
-- Voice, AI follow-ups and generated content need a real API key and have not been tested with live credentials in this build.
 - No auth: sessions are identified by an unguessable ID only. Rate limiting is in-memory per IP.
-- Browser needs microphone permission; use Chrome/Edge/Safari.
+- The PDF uses built-in fonts, so non-Latin characters (for example Devanagari) print as "?".
+- Browser needs microphone permission for voice; use Chrome or Edge.

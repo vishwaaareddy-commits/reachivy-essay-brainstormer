@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import ai, main, voice  # noqa: E402
+from app import ai, interview, main, voice  # noqa: E402
 from app.db import BSession, SessionLocal, init_db  # noqa: E402
 from conversations import MANALI, ROBOTICS  # noqa: E402
 
@@ -240,11 +240,16 @@ def say(sid, text):
 
 
 class Consistency(unittest.TestCase):
-    def test_offer_and_review_share_one_verdict(self):
+    def test_interview_ends_and_review_share_one_verdict(self):
         sid = new_session(MANALI, answers={"experience": ""})
         with mock.patch.object(ai, "chat_json", return_value=assessment(REAL)) as model:
-            self.assertEqual(chat(sid), ai.OFFER)
-            self.assertEqual(chat(sid), "Next question?")  # offered once only
+            with mock.patch.object(ai, "chat_text", return_value="should not be asked") as text_model:
+                r = client.post(f"/api/sessions/{sid}/chat").json()
+            self.assertTrue(r["complete"])  # enough evidence: the interview closes instead of asking more
+            self.assertEqual(r["reason"], "enough_information")
+            self.assertEqual(r["content"], interview.closing_message("enough_information"))
+            # For speed the reply is drafted while the readiness check runs; once the check says ready, it is never shown.
+            self.assertNotIn("should not be asked", json.dumps(client.get(f"/api/sessions/{sid}").json()))
             client.patch(f"/api/sessions/{sid}/answers", json={"answers": {"experience": ""}})  # unchanged save
             self.assertTrue(client.post(f"/api/sessions/{sid}/readiness").json()["ready"])
             cov = client.post(f"/api/sessions/{sid}/coverage").json()

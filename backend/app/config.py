@@ -25,7 +25,11 @@ ALLOWED_ORIGINS = list(dict.fromkeys(
     + ["http://localhost:3000", "http://127.0.0.1:3000"]
 ))
 # Optional regex for preview deployments, e.g. ^https://reachivy-essay-brainstormer-[a-z0-9-]+\.vercel\.app$
-FRONTEND_ORIGIN_REGEX = os.getenv("FRONTEND_ORIGIN_REGEX", "").strip()
+# Local development is always allowed on any port (Next.js moves to 3001+ when 3000 is busy), plus private network
+# addresses when the backend is deliberately started for other devices (npm run dev:lan binds it to the network).
+LOCAL_ORIGIN_REGEX = (r"^https?://(localhost|127\.0\.0\.1|\[::1\]|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}"
+                      r"|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(:\d+)?$")
+FRONTEND_ORIGIN_REGEX = "|".join(f"(?:{r})" for r in (os.getenv("FRONTEND_ORIGIN_REGEX", "").strip(), LOCAL_ORIGIN_REGEX) if r)
 MAX_MESSAGES = int(os.getenv("MAX_MESSAGES_PER_SESSION", "200"))
 AI_RPM = int(os.getenv("AI_REQUESTS_PER_MINUTE", "20"))
 VOICE_STARTS_PER_HOUR = int(os.getenv("VOICE_STARTS_PER_HOUR", "12"))

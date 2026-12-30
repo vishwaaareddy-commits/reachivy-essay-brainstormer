@@ -1,54 +1,92 @@
 "use client";
 import { useEffect, useState } from "react";
-import { api, Health, Outline, SessionData } from "@/lib/api";
+import { api, Health, HttpError, Report, SessionData, Unreachable } from "@/lib/api";
 import { Header, MockBanner } from "@/components/Shell";
-import { InfoForm, Welcome } from "@/components/Intro";
-import { Conversation } from "@/components/Conversation";
-import { Review } from "@/components/Review";
-import { OutlineView, StrategyView } from "@/components/Results";
+import { DetailsScreen } from "@/components/Intro";
+import { Interview } from "@/components/Interview";
+import { AnalysisStage } from "@/components/Analysis";
+import { ReportStage } from "@/components/Report";
 
-// 0 welcome, 1 info, 2 conversation, 3 review, 4 strategy, 5 outline  (progress shown as steps 1-5)
+// 1 details, 2 interview, 3 analysis, 4 essay strategy report
 const KEY = "reachivy-session";
 
+/** Where a saved session should reopen: the report if it exists, the analysis once the interview ended, else the interview. */
+const stepFor = (x: SessionData) => (x.report ? 4 : x.interview?.phase !== "interview" ? 3 : 2);
+
 export default function Home() {
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(1);
   const [s, setS] = useState<SessionData | null>(null);
-  const [outline, setOutline] = useState<Outline | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
   const [down, setDown] = useState("");
   const [resume, setResume] = useState<SessionData | null>(null);
+  const [draft, setDraft] = useState<Report | null>(null); // report edits not yet saved (e.g. words don't total the limit)
 
+  // Health check, retried every few seconds while the server is unreachable (e.g. still starting), so the page recovers
+  // by itself. The saved session is looked up once the server answers; it is forgotten only if the server says it is gone.
   useEffect(() => {
-    api<Health>("/api/health").then((h) => { setHealth(h); if (!h.database) setDown("The backend is running but cannot reach the database. Start it with: npm run db"); })
-      .catch((e) => setDown(e.message));
+    let stop = false, timer: ReturnType<typeof setTimeout>;
     const id = localStorage.getItem(KEY);
-    if (id) api<SessionData>(`/api/sessions/${id}`).then(setResume).catch(() => localStorage.removeItem(KEY));
+    const check = async (attempt: number) => {
+      try {
+        const h = await api<Health>("/api/health");
+        if (stop) return;
+        setHealth(h);
+        setDown(h.database ? "" : "The backend is running but cannot reach the database. Start it with: npm run db");
+        if (id) api<SessionData>(`/api/sessions/${id}`).then(setResume)
+          .catch((e) => { if (e instanceof HttpError && e.status === 404) localStorage.removeItem(KEY); });
+      } catch (e: any) {
+        if (stop) return;
+        setDown(e instanceof Unreachable ? `${e.message} Retrying automatically…` : e.message);
+        timer = setTimeout(() => check(attempt + 1), Math.min(10000, 2000 + attempt * 1000));
+      }
+    };
+    check(0);
+    return () => { stop = true; clearTimeout(timer); };
   }, []);
 
-  const created = (x: SessionData) => { localStorage.setItem(KEY, x.id); setS(x); setStep(2); };
-  const reset = () => { localStorage.removeItem(KEY); setS(null); setOutline(null); setResume(null); setStep(0); };
-  const home = () => { if (step === 0 || confirm("Leave this session? Your progress is saved, and you can resume it from the start page in this browser.")) { setS(null); setOutline(null); setStep(0); } };
-  const doResume = async (old: SessionData) => {
+  useEffect(() => { window.scrollTo(0, 0); }, [step]);
+
+  const created = (x: SessionData) => { localStorage.setItem(KEY, x.id); setS(x); setDraft(null); setStep(2); };
+  const leave = () => { setS(null); setStep(1); };
+  const reset = () => { localStorage.removeItem(KEY); setResume(null); setDraft(null); leave(); };
+  const home = () => {
+    if (step === 1) return;
+    if (confirm("Leave this session? Your progress is saved, and you can resume it from the start page in this browser.")) { setResume(s); leave(); }
+  };
+  const open = async () => {
+    if (!resume) return;
     // Always reload: the copy fetched when the page opened may be out of date.
-    let x: SessionData;
-    try { x = await api<SessionData>(`/api/sessions/${old.id}`); } catch (e: any) { setDown(e.message); return; }
-    setDown(""); setResume(x); setS(x); setOutline(x.outline);
-    setStep(x.outline ? 5 : x.strategy ? 4 : Object.values(x.answers || {}).some(Boolean) ? 3 : 2);
+    try { const x = await api<SessionData>(`/api/sessions/${resume.id}`); setDown(""); setS(x); setStep(stepFor(x)); }
+    catch (e: any) { setDown(e.message); }
+  };
+  const discard = async () => {
+    if (!resume || !confirm("Delete the saved session and all of its data?")) return;
+    await api(`/api/sessions/${resume.id}`, "DELETE").catch(() => {});
+    reset();
   };
 
   const mock = health?.mock_mode || s?.mock_mode;
   return (
     <>
       {mock && <MockBanner />}
-      {down && <div className="bg-clay-soft px-5 py-2 text-center text-sm text-clay">{down}</div>}
+      {down && <div className="bg-warn-soft px-5 py-2 text-center text-sm text-warn print:hidden">{down}</div>}
       <Header step={step} onHome={home} session={step >= 2 ? s : null} />
       <main>
-        {step === 0 && <Welcome onStart={() => setStep(1)} resume={resume} onResume={() => resume && doResume(resume)} onDiscard={async () => { if (resume && confirm("Delete the saved session and all of its data?")) { await api(`/api/sessions/${resume.id}`, "DELETE").catch(() => {}); reset(); } }} />}
-        {step === 1 && <InfoForm onCreated={created} />}
-        {step === 2 && s && <Conversation session={s} onDone={(x) => { setS(x); setStep(3); }} />}
-        {step === 3 && s && <Review session={s} onBack={() => setStep(2)} onNext={(x) => { setS(x); setStep(4); }} />}
-        {step === 4 && s?.strategy && <StrategyView session={s} onRegen={(strategy) => setS({ ...s, strategy, strategy_stale: false, outline: null })} onBack={() => setStep(3)} onNext={(o) => { setOutline(o); setStep(5); }} />}
-        {step === 5 && s && outline && <OutlineView session={s} initial={outline} onBack={() => setStep(4)} onDelete={reset} />}
+        {step === 1 && <DetailsScreen onCreated={created} resume={resume} onResume={open} onDiscard={discard} />}
+        {step === 2 && s && <Interview key={s.id} session={s} onDone={(x) => { setS(x); setStep(3); }} />}
+        {step === 3 && s && <AnalysisStage key={s.id} session={s} onDone={(x) => { setS(x); setStep(4); }} />}
+        {step === 4 && s?.report && (
+          <ReportStage
+            key={s.report.id}
+            session={s}
+            draft={draft?.id === s.report.id ? draft : null}
+            onDraft={setDraft}
+            onSaved={(report) => setS((p) => (p ? { ...p, report } : p))}
+            onBack={() => setStep(3)}
+            onRegen={(x) => { setDraft(null); setS(x); }}
+            onDelete={reset}
+          />
+        )}
       </main>
     </>
   );
