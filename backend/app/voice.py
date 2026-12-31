@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import wave
 from collections import deque
@@ -57,6 +58,10 @@ def _rms(pcm: bytes) -> float:
     return math.sqrt(sum(x * x for x in a) / n)
 SR = 24000
 PLACEHOLDER = "…"
+TURN_GRACE_S = config.VOICE_TURN_GRACE_S
+# Audio kept from before the provider's "speech started": detection lags the first word a little, more so while Ivy is
+# talking (an interruption), so 0.8 s of lead-in keeps the opening words in the transcript.
+LEAD_IN_FRAMES = 20  # after the end of a turn, how long to wait for the student to carry on
 
 
 # ---------- small sync helpers (run in threads) ----------
@@ -131,7 +136,7 @@ FRIENDLY = {
 # A refusal (401/402/403) will not fix itself in seconds: stop contacting the provider for a while instead of retrying.
 DENIED_PAUSE_S = 300
 BUSY_PAUSE_S = 60
-_block = {"code": "", "until": 0.0}
+_block = {"code": "", "until": 0.0, "reason": ""}
 
 
 class VoiceUnavailable(RuntimeError):
@@ -142,26 +147,167 @@ class VoiceUnavailable(RuntimeError):
         self.code, self.retry_after = code, retry_after
 
 
-def status() -> dict:
-    """Whether live voice (and new voice previews) can be tried right now, without contacting the provider."""
+# ---------- provider error details (server log only, secrets removed) ----------
+_SECRET = re.compile(r"(sk-[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9._\-]{8,}|eyJ[A-Za-z0-9._\-]{20,})")
+
+
+def redact(text: str) -> str:
+    """Removes the configured API key and anything shaped like a key or token from text bound for the log."""
+    t = str(text or "")
+    if config.OPENROUTER_API_KEY:
+        t = t.replace(config.OPENROUTER_API_KEY, "[redacted]")
+    return _SECRET.sub("[redacted]", t)
+
+
+def _provider_error(e: Exception) -> str:
+    """OpenRouter's own error message from a refused handshake (redacted, shortened), or ''."""
+    body = getattr(getattr(e, "response", None), "body", None) or b""
+    try:
+        raw = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)
+    except Exception:
+        return ""
+    try:
+        j = json.loads(raw)
+        err = j.get("error") if isinstance(j, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else (err or j.get("message", "") if isinstance(j, dict) else "")
+        raw = str(msg or raw)
+    except ValueError:
+        pass
+    return redact(" ".join(raw.split()))[:300].rstrip(". ")
+
+
+_BUDGET_WORDS = re.compile(r"budget|insufficient|credit|balance|spend|limit", re.I)
+
+
+def _refusal_reason(status_code: int, message: str) -> str:
+    """Why the provider refused: 'budget' (spending limit/credits), 'auth' (key rejected) or 'access' (no realtime access)."""
+    if status_code == 402 or (status_code == 403 and _BUDGET_WORDS.search(message or "")):
+        return "budget"
+    return "auth" if status_code == 401 else "access"
+
+
+_REASON_LOG = {
+    "budget": "insufficient key, guardrail or workspace budget for a realtime session (raise the key's spending limit or add credits)",
+    "auth": "the API key was rejected",
+    "access": "this key has no access to the Realtime (alpha) API",
+}
+
+
+# ---------- key budget (OpenRouter GET /api/v1/key): reporting only, never gates a connection attempt ----------
+# OpenRouter publishes no minimum budget for realtime sessions. Observed: a session was refused with $0.92 remaining.
+# So voice is reported unavailable for budget only when it is certain: nothing remains, or the provider already refused a
+# session at this budget level or higher. A low but unconfirmed budget is only logged.
+BUDGET_TTL_S = 60
+BUDGET_TIMEOUT_S = 4
+LOW_BUDGET_USD = 1.0
+_budget = {"checked": 0.0, "known": False, "unlimited": False, "remaining": None, "refused_at": None, "refused_pending": False, "busy": False, "warned": None}
+_budget_lock = threading.Lock()
+
+
+def _fetch_key_info() -> Optional[dict]:
+    """The 'data' object from OpenRouter's key-info endpoint, or None if the check failed. Never raises."""
+    try:
+        r = httpx.get(f"{config.OPENROUTER_BASE}/key", headers={"Authorization": f"Bearer {config.OPENROUTER_API_KEY}"},
+                      timeout=BUDGET_TIMEOUT_S)
+        if r.status_code != 200:
+            log.info("key budget check: HTTP %s (budget unknown; voice status unchanged)", r.status_code)
+            return None
+        d = r.json().get("data")
+        return d if isinstance(d, dict) else None
+    except Exception as e:
+        log.info("key budget check failed: %s (budget unknown; voice status unchanged)", type(e).__name__)
+        return None
+
+
+def _num(v) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _read_budget(d: Optional[dict]) -> Optional[dict]:
+    """{'unlimited': bool, 'remaining': float|None} from key info, or None when the data is missing or unexpected."""
+    if not isinstance(d, dict) or "limit" not in d:
+        return None
+    vals = [x for x in (_num(d.get("limit_remaining")),) if x is not None]
+    eb = d.get("effective_budget")
+    if isinstance(eb, dict) and _num(eb.get("remaining_usd")) is not None:
+        vals.append(_num(eb["remaining_usd"]))  # the budget that blocks requests first (key, guardrail or workspace)
+    if vals:
+        return {"unlimited": False, "remaining": min(vals)}
+    if d.get("limit") is None and d.get("limit_remaining") is None and not isinstance(eb, dict):
+        return {"unlimited": True, "remaining": None}
+    return None  # a limit without a usable remaining figure: unexpected, so treated as unknown
+
+
+def refresh_budget() -> None:
+    """Re-reads the key budget (at most once per BUDGET_TTL_S; one check at a time)."""
+    if not config.VOICE_AVAILABLE or config.TEXT_PROVIDER != "openrouter":
+        return
+    with _budget_lock:
+        if _budget["busy"] or time.time() - _budget["checked"] < BUDGET_TTL_S:
+            return
+        _budget["busy"] = True
+    try:
+        b = _read_budget(_fetch_key_info())
+        with _budget_lock:
+            _budget["checked"] = time.time()
+            if b is None:
+                _budget.update(known=False, unlimited=False, remaining=None)
+            else:
+                if _budget["refused_pending"] and b["remaining"] is not None:
+                    _budget.update(refused_at=b["remaining"], refused_pending=False)  # the level the provider just refused at
+                elif b["remaining"] is not None and _budget["refused_at"] is not None and b["remaining"] > _budget["refused_at"] + 0.005:
+                    _budget["refused_at"] = None  # more budget than when the provider refused: worth trying again
+                _budget.update(known=True, **b)
+                low = (not b["unlimited"]) and b["remaining"] < LOW_BUDGET_USD
+                if low and _budget["warned"] != round(b["remaining"], 2):
+                    _budget["warned"] = round(b["remaining"], 2)
+                    log.warning("key budget low: $%.2f remaining; realtime sessions may be refused", b["remaining"])
+    finally:
+        with _budget_lock:
+            _budget["busy"] = False
+
+
+def _refresh_budget_soon() -> None:
+    """Starts a budget check in the background if one is due, so status() never waits for the network."""
+    if time.time() - _budget["checked"] >= BUDGET_TTL_S and not _budget["busy"]:
+        threading.Thread(target=refresh_budget, daemon=True).start()
+
+
+def _budget_blocked() -> bool:
+    """True only when the budget certainly cannot open a realtime session."""
+    if not _budget["known"] or _budget["unlimited"] or _budget["remaining"] is None:
+        return False
+    rem, refused = _budget["remaining"], _budget["refused_at"]
+    return rem <= 0 or (refused is not None and rem <= refused + 0.005)
+
+
+def status(wait: bool = False) -> dict:
+    """Whether live voice (and new voice previews) can be tried right now, without opening a realtime session.
+    `wait`: refresh a stale budget check before answering (bounded by BUDGET_TIMEOUT_S); otherwise it refreshes in the background."""
     if not config.VOICE_AVAILABLE:
-        return {"state": "off", "code": "voice_off", "message": FRIENDLY["voice_off"], "retry_after": 0}
+        return {"state": "off", "code": "voice_off", "message": FRIENDLY["voice_off"], "retry_after": 0, "reason": "not_configured"}
     left = int(_block["until"] - time.time())
     if _block["code"] and left > 0:
-        return {"state": "unavailable", "code": _block["code"], "message": FRIENDLY[_block["code"]], "retry_after": left}
-    return {"state": "ok", "code": "", "message": "", "retry_after": 0}
+        return {"state": "unavailable", "code": _block["code"], "message": FRIENDLY[_block["code"]], "retry_after": left,
+                "reason": _block["reason"] or _block["code"]}
+    refresh_budget() if wait else _refresh_budget_soon()
+    if _budget_blocked():
+        return {"state": "unavailable", "code": "voice_denied", "message": FRIENDLY["voice_denied"], "retry_after": BUDGET_TTL_S,
+                "reason": "budget"}
+    return {"state": "ok", "code": "", "message": "", "retry_after": 0, "reason": ""}
 
 
-def _pause(code: str, secs: int, detail: str) -> VoiceUnavailable:
-    _block.update(code=code, until=time.time() + secs)
+def _pause(code: str, secs: int, detail: str, reason: str = "") -> VoiceUnavailable:
+    _block.update(code=code, until=time.time() + secs, reason=reason)
     log.warning("realtime voice refused (%s): pausing voice for %ds. %s", code, secs, detail)
     return VoiceUnavailable(code, secs)
 
 
 async def _connect():
-    st = status()
-    if st["state"] == "unavailable":  # refused recently: answer at once, without another request to the provider
-        raise VoiceUnavailable(st["code"], st["retry_after"])
+    # Only an actual recent refusal (the 300 s pause) stops an attempt; the budget estimate never does.
+    left = int(_block["until"] - time.time())
+    if _block["code"] and left > 0:  # refused recently: answer at once, without another request to the provider
+        raise VoiceUnavailable(_block["code"], left)
     kw = "additional_headers" if "additional_headers" in inspect.signature(websockets.connect).parameters else "extra_headers"
     url = f"{config.OPENROUTER_REALTIME_URL}?model={config.OPENROUTER_REALTIME_MODEL}"
     last = "unknown"
@@ -170,16 +316,21 @@ async def _connect():
             up = await websockets.connect(
                 url, **{kw: {"Authorization": f"Bearer {config.OPENROUTER_API_KEY}"}}, max_size=None, open_timeout=12
             )
-            _block.update(code="", until=0.0)
+            _block.update(code="", until=0.0, reason="")
+            _budget.update(refused_at=None, refused_pending=False)
             return up
         except Exception as e:  # the alpha endpoint occasionally 503s or times out: retry those, never a refusal
             status_code = getattr(getattr(e, "response", None), "status_code", None)
             if status_code in (401, 402, 403):
-                hint = {401: "The key was rejected.", 402: "The account balance is too low for realtime.",
-                        403: "This key has no access to the Realtime (alpha) API."}[status_code]
-                raise _pause("voice_denied", DENIED_PAUSE_S, f"HTTP {status_code}: {hint} Check the OpenRouter account; text chat is unaffected.")
+                msg = _provider_error(e)
+                reason = _refusal_reason(status_code, msg)
+                if reason == "budget":  # remember the budget level the provider refused at, so status() can report it
+                    _budget.update(refused_pending=True, checked=0.0)  # filled in by the next budget reading
+                    _refresh_budget_soon()
+                raise _pause("voice_denied", DENIED_PAUSE_S,
+                             f"HTTP {status_code}, {_REASON_LOG[reason]}. Provider said: {msg or '(no message)'}. Text chat is unaffected.", reason)
             if status_code == 429:
-                raise _pause("voice_busy", BUSY_PAUSE_S, "HTTP 429: realtime session limit reached.")
+                raise _pause("voice_busy", BUSY_PAUSE_S, f"HTTP 429, realtime session limit reached. Provider said: {_provider_error(e) or '(no message)'}", "rate_limit")
             last = f"{type(e).__name__}{f' {status_code}' if status_code else ''}"
             await asyncio.sleep(1.5)
     log.warning("realtime voice unreachable after 3 attempts (%s)", last)
@@ -326,11 +477,11 @@ async def handle(ws: WebSocket) -> None:
     tag = sid[:6]
     st = {"ready": False, "seg": None, "coach": "", "coach_saved": False, "frames": 0, "bytes": 0, "peak": 0,
           "win_frames": 0, "audio_out": 0, "resp_audio": 0, "seen": {},
-          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False,
+          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False, "held": None, "grace": None, "manual": False,
           "stt": prefs.stt_hint(s), "voice": prefs.voice_of(s)}
     log.info("%s relay: client connected, upstream open (model=%s, stt=%s, voice=%s, language=%s)", tag, config.OPENROUTER_REALTIME_MODEL,
              config.OPENROUTER_STT_MODEL, st["voice"], prefs.lang_of(s))
-    prebuf: deque = deque(maxlen=750)  # last ~30 s of mic audio (40 ms chunks); the last 400 ms lead-in each turn
+    prebuf: deque = deque(maxlen=750)  # last ~30 s of mic audio (40 ms chunks); LEAD_IN_FRAMES of it start each turn
     transcribing: set = set()
     placeholders: set = set()
 
@@ -401,7 +552,11 @@ async def handle(ws: WebSocket) -> None:
             "audio": {
                 # eagerness "low": waits longer before deciding the student has finished, so thinking pauses mid-answer are tolerated.
                 # No idle/silence timeout is set anywhere: a student may take as long as they need before speaking.
-                "input": {"format": {"type": "audio/pcm", "rate": SR}, "turn_detection": {"type": "semantic_vad", "eagerness": config.VOICE_EAGERNESS}},
+                # create_response off: the provider ends a turn after any complete-sounding sentence ("Hi, I'm Ivy." [pause]),
+                # which split one answer into several turns, each starting a reply that was then cancelled. The relay waits
+                # TURN_GRACE_S after the end of a turn, merges the next part if the student carries on, then asks for the reply.
+                "input": {"format": {"type": "audio/pcm", "rate": SR},
+                          "turn_detection": {"type": "semantic_vad", "eagerness": config.VOICE_EAGERNESS, "create_response": False}},
                 "output": {"format": {"type": "audio/pcm", "rate": SR}, "voice": st["voice"]},
             },
         },
@@ -441,6 +596,36 @@ async def handle(ws: WebSocket) -> None:
         if st["speaking"]:
             await up_send({"type": "response.cancel"})
             await tell(type="clear")
+
+    async def finalize_turn(delay: float, create: bool = True):
+        """End of a student turn: after `delay` with no new speech, transcribe the whole answer once and ask for Ivy's reply."""
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return  # the student carried on: speech_started merged this part into the continuing turn
+        st["grace"] = None
+        seg, st["held"] = st["held"], None
+        if seg is not None and _loud(bytes(seg)):
+            mid = await asyncio.to_thread(_save, sid, "student", PLACEHOLDER)  # reserves the turn's place in order
+            if mid:
+                placeholders.add(mid)
+                await tell(type="student_pending", id=mid)
+                task = asyncio.create_task(transcribe(mid, bytes(seg)))
+                transcribing.add(task)
+                task.add_done_callback(transcribing.discard)
+        elif seg is not None:
+            log.info("%s turn ignored: %.1fs audio, rms=%.0f (too short or too quiet)", tag, len(seg) / (2 * SR), _rms(bytes(seg)))
+        if create:
+            log.info("%s turn complete: reply requested", tag)
+            await up_send({"type": "response.create"})
+
+    def cancel_grace() -> bool:
+        if st["grace"] is not None:
+            st["grace"].cancel()
+            st["grace"] = None
+            return True
+        return False
 
     async def client_to_up():
         nonlocal guidance  # a mid-call language change replaces the live guidance
@@ -491,8 +676,8 @@ async def handle(ws: WebSocket) -> None:
                         st["seg"] = bytearray(b"".join(chunks[max(0, first - 10):]))
                         prebuf.clear()
                     log.info("%s manual commit requested (turn audio so far %.1fs)", tag, len(st["seg"]) / (2 * SR))
+                    st["manual"] = True  # the committed event finalizes at once and requests the reply
                     await up_send({"type": "input_audio_buffer.commit"})
-                    await up_send({"type": "response.create"})
                 if j.get("type") == "focus" and st["ready"] and not st["closing"]:
                     idea = str(j.get("text", "")).strip()[:200]
                     if idea:  # steers the next spoken question only; nothing is saved as the student's words
@@ -504,6 +689,8 @@ async def handle(ws: WebSocket) -> None:
                     if not txt:
                         continue
                     log.info("%s typed text received (%d chars) -> model", tag, len(txt))
+                    if cancel_grace():  # a spoken part was waiting for its grace: save it first, in order
+                        await finalize_turn(0, create=False)
                     mid = await asyncio.to_thread(_save, sid, "student", txt)
                     if not mid:
                         await tell(type="error", message="Conversation length limit reached. Press End interview to continue.")
@@ -540,8 +727,14 @@ async def handle(ws: WebSocket) -> None:
                 await ws.send_bytes(pcm_out)
             elif t == "input_audio_buffer.speech_started":
                 log.info("%s vad: speech_started (mic frames received so far: %d)", tag, st["frames"])
-                if st["seg"] is None:
-                    st["seg"] = bytearray(b"".join(list(prebuf)[-10:]))
+                if cancel_grace() and st["held"] is not None:
+                    # The student carried on within the grace: one answer, not two turns.
+                    st["seg"], st["held"] = st["held"], None
+                    st["seg"].extend(b"".join(prebuf))
+                    prebuf.clear()
+                    log.info("%s vad: student continued within %.1fs: merged into the same turn", tag, TURN_GRACE_S)
+                elif st["seg"] is None:
+                    st["seg"] = bytearray(b"".join(list(prebuf)[-LEAD_IN_FRAMES:]))
                     prebuf.clear()
                 await tell(type="activity", value="listening")
                 await tell(type="clear")  # barge-in: browser drops queued coach audio
@@ -552,16 +745,12 @@ async def handle(ws: WebSocket) -> None:
                 if seg is None:
                     log.warning("%s vad: committed but no speech segment was captured", tag)
                 else:
-                    log.info("%s vad: committed turn: %.1fs audio, rms=%.0f, %s", tag, len(seg) / (2 * SR), _rms(bytes(seg)),
-                             "sent to STT" if _loud(bytes(seg)) else "IGNORED (too short or too quiet)")
-                if seg is not None and _loud(bytes(seg)):
-                    mid = await asyncio.to_thread(_save, sid, "student", PLACEHOLDER)  # reserves the turn's place in order
-                    if mid:
-                        placeholders.add(mid)
-                        await tell(type="student_pending", id=mid)
-                        task = asyncio.create_task(transcribe(mid, bytes(seg)))
-                        transcribing.add(task)
-                        task.add_done_callback(transcribing.discard)
+                    log.info("%s vad: committed turn part: %.1fs audio, rms=%.0f", tag, len(seg) / (2 * SR), _rms(bytes(seg)))
+                if seg is not None:
+                    st["held"] = (st["held"] or bytearray()) + seg
+                cancel_grace()
+                manual, st["manual"] = st["manual"], False
+                st["grace"] = asyncio.create_task(finalize_turn(0 if manual else TURN_GRACE_S))
             elif t == "response.created":
                 st["speaking"] = True
                 st["coach"], st["coach_saved"], st["resp_audio"] = "", False, 0
@@ -583,8 +772,9 @@ async def handle(ws: WebSocket) -> None:
                         await send_goodbye()
             elif t == "error":
                 err = e.get("error", {})
-                if err.get("code") == "response_cancel_not_active":
-                    continue  # the reply had already finished when we tried to interrupt it
+                if err.get("code") in ("response_cancel_not_active", "conversation_already_has_active_response"):
+                    log.info("%s upstream: %s (harmless)", tag, err.get("code"))
+                    continue  # the reply had already finished, or one is already under way
                 log.error("%s upstream ERROR: code=%s message=%s", tag, err.get("code"), str(err.get("message"))[:200])
                 await tell(type="notice", message="Ivy had trouble with that last bit of audio. Please say it again, or type it.")
 
@@ -625,6 +815,7 @@ async def handle(ws: WebSocket) -> None:
                 await tell(type="error", message="The voice connection was interrupted. Press Reconnect, or keep typing.")
     finally:
         log.info("%s relay closing: frames_in=%d, upstream events seen=%s", tag, st["frames"], st["seen"])
+        cancel_grace()
         for t_ in [*tasks, *checks]:
             t_.cancel()
         try:

@@ -365,16 +365,17 @@ async def voice_preview(voice_id: str, lang: str = prefs.DEFAULT_LANG):
         raise HTTPException(404, "Unknown voice or language.")
     except voice.VoiceUnavailable as e:  # the provider refused or is busy: say so plainly, and when to try again
         raise HTTPException(503, "Voice samples are temporarily unavailable.", headers={"Retry-After": str(max(1, e.retry_after or 30))})
-    except Exception:
-        log.exception("voice preview %s/%s failed", voice_id, lang)
+    except Exception as e:
+        log.warning("voice preview %s/%s failed: %s", voice_id, lang, voice.redact(str(e))[:200])
         raise HTTPException(502, "This voice sample couldn't be loaded right now.", headers={"Retry-After": str(voice.PREVIEW_FAIL_PAUSE_S)})
     return Response(wav, media_type="audio/wav", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/api/voice/status")
 def voice_service_status():
-    """Can live voice be tried right now? Never contacts the voice provider; lists the samples that play regardless."""
-    return {**voice.status(), "cached_previews": voice.cached_previews()}
+    """Can live voice be tried right now? Never opens a realtime session; lists the samples that play regardless."""
+    # wait=True: a stale budget figure is refreshed first (one quick key-info read, at most once a minute, 4 s timeout).
+    return {**voice.status(wait=True), "cached_previews": voice.cached_previews()}
 
 
 @app.websocket("/api/voice/ws")

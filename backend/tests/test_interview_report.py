@@ -27,6 +27,8 @@ from app.db import BSession, SessionLocal, init_db  # noqa: E402
 from conversations import MANALI, ROBOTICS  # noqa: E402
 
 init_db()
+# The key-budget check is a real HTTP call: keep the whole suite offline (individual tests replace this stub).
+mock.patch.object(voice, "_fetch_key_info", return_value=None).start()
 client = TestClient(main.app)
 PROMPT = "How has your life experience contributed to your personal story and what you want to pursue at this college?"
 KEYS = ["experience", "challenge", "learned", "character", "perspective", "college", "future"]
@@ -632,6 +634,124 @@ class VoiceFinish(unittest.TestCase):
         self.assertEqual(interview.turns(load(sid)), 1)  # the chip is not something the student said
 
 
+class VoiceTurns(unittest.TestCase):
+    """Spoken turns: the end of a turn is detected by the provider; a pause inside an answer must not split it."""
+
+    LOUD = (b"\xb8\x0b" * 960)  # one 40 ms frame at amplitude 3000
+
+    def _call(self, script):
+        """script: list of ('mic', seconds) | ('up', event_type) | ('client', json) | ('sleep', s). Returns (sent, stt_lengths, msgs)."""
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(json.dumps({"type": "session.updated"}))
+        sent, stt, loop = [], [], {}
+
+        class Upstream:
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+            async def close(self):
+                pass
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                loop["l"] = asyncio.get_running_loop()
+                return await queue.get()
+
+        def push(event_type):  # from the test thread into the relay's event loop, thread-safely
+            loop["l"].call_soon_threadsafe(queue.put_nowait, json.dumps({"type": event_type}))
+
+        async def connect():
+            return Upstream()
+
+        def fake_stt(pcm, lang=None):
+            stt.append(len(pcm) / 48000)
+            return f"answer {len(stt)}"
+
+        sid = new_session({"college": "X", "turns": [["student", "I coach chess."], ["assistant", "What was hard about it?"]]})
+        main._voice_starts.clear()
+        for k in [k for k in main._hits if k.startswith("voice:")]:
+            main._hits[k].clear()  # many relay tests run in one hour from one address: keep the hourly voice limit out of the way
+        msgs = []
+        with mock.patch.object(voice, "_connect", connect), mock.patch.object(voice, "_stt", fake_stt), \
+                mock.patch.object(voice, "TURN_GRACE_S", 0.4), mock.patch.object(ai, "chat_json", return_value=readiness(challenge="thin")):
+            with client.websocket_connect(f"/api/voice/ws?session_id={sid}", headers={"origin": "http://localhost:3000"}) as ws:
+                while ws.receive_json().get("type") != "ready":
+                    pass
+                for kind, arg in script:
+                    if kind == "mic":
+                        for _ in range(int(arg / 0.04)):
+                            ws.send_bytes(self.LOUD)
+                        time.sleep(0.1)
+                    elif kind == "up":
+                        push(arg)
+                        time.sleep(0.1)
+                    elif kind == "client":
+                        ws.send_text(json.dumps(arg))
+                        time.sleep(0.1)
+                    else:
+                        time.sleep(arg)
+                ws.send_text(json.dumps({"type": "end"}))
+                while True:
+                    m = ws.receive_json()
+                    msgs.append(m)
+                    if m["type"] == "closed":
+                        break
+        return sent, stt, msgs, sid
+
+    def test_provider_does_not_auto_reply_the_relay_does(self):
+        sent, *_ = self._call([])
+        td = sent[0]["session"]["audio"]["input"]["turn_detection"]
+        self.assertEqual(td["type"], "semantic_vad")
+        self.assertIs(td["create_response"], False)
+
+    def test_a_finished_answer_is_transcribed_once_and_ivy_replies_automatically(self):
+        sent, stt, msgs, sid = self._call([("mic", 0.4), ("up", "input_audio_buffer.speech_started"), ("mic", 1.2),
+                                           ("up", "input_audio_buffer.speech_stopped"), ("up", "input_audio_buffer.committed"), ("sleep", 0.8)])
+        self.assertEqual(len(stt), 1)
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 1)  # reply requested with no button press
+        self.assertIn("answer 1", [m.get("text") for m in msgs if m["type"] == "student_final"])
+
+    def test_a_pause_inside_an_answer_does_not_split_it(self):
+        sent, stt, msgs, sid = self._call([
+            ("up", "input_audio_buffer.speech_started"), ("mic", 0.8), ("up", "input_audio_buffer.committed"),   # "Hi, I'm Ivy." [pause]
+            ("up", "input_audio_buffer.speech_started"), ("mic", 1.6), ("up", "input_audio_buffer.committed"),   # carries on within the grace
+            ("sleep", 0.8)])
+        self.assertEqual(len(stt), 1)  # one answer, one transcription
+        self.assertGreater(stt[0], 2.0)  # with both parts in it
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 1)  # no reply started and cancelled
+        students = [m for m in load_msgs(sid) if m.role == "student"]
+        self.assertEqual([m.content for m in students][-1], "answer 1")
+        self.assertEqual(len(students), 2)  # the earlier typed answer + this one spoken answer
+
+    def test_separate_answers_after_the_grace_stay_separate(self):
+        sent, stt, *_ = self._call([
+            ("up", "input_audio_buffer.speech_started"), ("mic", 0.8), ("up", "input_audio_buffer.committed"), ("sleep", 0.8),
+            ("up", "input_audio_buffer.speech_started"), ("mic", 0.8), ("up", "input_audio_buffer.committed"), ("sleep", 0.8)])
+        self.assertEqual(len(stt), 2)
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 2)
+
+    def test_im_done_speaking_replies_at_once_and_only_once(self):
+        sent, stt, *_ = self._call([("up", "input_audio_buffer.speech_started"), ("mic", 1.0), ("client", {"type": "commit"}),
+                                    ("up", "input_audio_buffer.committed"), ("sleep", 0.15)])
+        self.assertEqual(len(stt), 1)
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 1)
+
+    def test_typing_during_the_grace_keeps_order_and_asks_for_one_reply(self):
+        sent, stt, msgs, sid = self._call([("up", "input_audio_buffer.speech_started"), ("mic", 1.0), ("up", "input_audio_buffer.committed"),
+                                           ("client", {"type": "text", "text": "And then I wrote it down."}), ("sleep", 0.8)])
+        self.assertEqual(len(stt), 1)
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 1)
+        students = [m.content for m in load_msgs(sid) if m.role == "student"]
+        self.assertEqual(students[-2:], ["answer 1", "And then I wrote it down."])  # spoken part first, then the typed one
+
+
+def load_msgs(sid):
+    with SessionLocal() as db:
+        return list(db.get(BSession, sid).messages)
+
+
 class Speed(unittest.TestCase):
     def test_reply_does_not_wait_for_a_slow_readiness_check(self):
         sid = new_session(MANALI)  # 5 answers, so the check runs on this turn
@@ -922,7 +1042,8 @@ class VoiceFailures(unittest.TestCase):
     """The realtime provider refusing or failing must never break typing, leak details, or be hammered with retries."""
 
     def setUp(self):
-        voice._block.update(code="", until=0.0)
+        voice._block.update(code="", until=0.0, reason="")
+        voice._budget.update(checked=0.0, known=False, unlimited=False, remaining=None, refused_at=None, refused_pending=False, busy=False)
         voice._preview_failed.clear()
         main._voice_starts.clear()
         self.calls = 0
@@ -1010,6 +1131,135 @@ class VoiceFailures(unittest.TestCase):
         self.assertEqual(second.status_code, 502)
         self.assertEqual(self.calls, calls)  # no new provider request for the sample that just failed
         self.assertNotIn("down", second.text)
+
+
+class _Refused403Body(_Refused):
+    def __init__(self, code, body: bytes):
+        super().__init__(code)
+        self.response.body = body
+
+
+BUDGET_BODY = b'{"error":{"message":"Remaining key, guardrail, or workspace budget is insufficient for this realtime session.","code":403}}'
+
+
+class VoiceBudget(unittest.TestCase):
+    """Provider refusals are logged with OpenRouter's real reason (secrets removed); the key budget is reported honestly."""
+
+    def setUp(self):
+        voice._block.update(code="", until=0.0, reason="")
+        voice._budget.update(checked=0.0, known=False, unlimited=False, remaining=None, refused_at=None, refused_pending=False,
+                             busy=False, warned=None)
+        main._voice_starts.clear()
+        self.calls = 0
+
+    tearDown = setUp
+
+    def _key(self, data):
+        return mock.patch.object(voice, "_fetch_key_info", return_value=data)
+
+    def _refuse(self, exc):
+        async def connect(*a, **k):
+            self.calls += 1
+            raise exc
+        return mock.patch.object(voice.websockets, "connect", connect)
+
+    def _connect(self):
+        return asyncio.run(voice._connect())
+
+    def test_budget_refusal_is_logged_as_budget_with_the_provider_message(self):
+        with self._key({"limit": 5, "limit_remaining": 0.92}), self._refuse(_Refused403Body(403, BUDGET_BODY)), \
+                self.assertLogs("voice", "WARNING") as logs:
+            with self.assertRaises(voice.VoiceUnavailable) as e:
+                self._connect()
+            voice.refresh_budget()
+        text = "\n".join(logs.output)
+        self.assertIn("insufficient key, guardrail or workspace budget", text)
+        self.assertIn("Remaining key, guardrail, or workspace budget is insufficient", text)
+        self.assertNotIn("no access to the Realtime", text)
+        self.assertEqual(str(e.exception), voice.FRIENDLY["voice_denied"])  # students still see only the friendly line
+        self.assertEqual(voice._block["reason"], "budget")
+        self.assertEqual(voice._budget["refused_at"], 0.92)
+
+    def test_access_refusal_is_told_apart_from_budget(self):
+        body = b'{"error":{"message":"This model is not available for your key.","code":403}}'
+        with self._refuse(_Refused403Body(403, body)), self.assertLogs("voice", "WARNING") as logs:
+            with self.assertRaises(voice.VoiceUnavailable):
+                self._connect()
+        self.assertIn("no access to the Realtime (alpha) API", "\n".join(logs.output))
+        self.assertEqual(voice._block["reason"], "access")
+
+    def test_secrets_are_redacted_from_provider_messages(self):
+        body = ('{"error":{"message":"Key %s or sk-or-v1-abcdef0123456789abcdef is over budget. Bearer abcdefghijklmnop"}}'
+                % main.config.OPENROUTER_API_KEY).encode()
+        with self._refuse(_Refused403Body(403, body)), self.assertLogs("voice", "WARNING") as logs:
+            with self.assertRaises(voice.VoiceUnavailable):
+                self._connect()
+        text = "\n".join(logs.output)
+        for secret in (main.config.OPENROUTER_API_KEY, "sk-or-v1-abcdef0123456789abcdef", "abcdefghijklmnop"):
+            self.assertNotIn(secret, text)
+        self.assertIn("[redacted]", text)
+
+    def test_status_reports_budget_only_when_certain(self):
+        cases = [  # (key info, refused at this level?, expected state)
+            ({"limit": 5, "limit_remaining": 0.92}, True, "unavailable"),   # provider refused at this level: certain
+            ({"limit": 5, "limit_remaining": 0.92}, False, "ok"),           # low, but not confirmed: just logged
+            ({"limit": 5, "limit_remaining": 0}, False, "unavailable"),     # nothing left
+            ({"limit": 5, "limit_remaining": 3.0}, True, "ok"),             # budget raised since the refusal
+            ({"limit": None, "limit_remaining": None}, False, "ok"),        # unlimited key
+            ({"limit": None, "limit_remaining": None, "effective_budget": {"remaining_usd": 0}}, False, "unavailable"),  # workspace budget
+            (None, True, "ok"),                                             # check failed / timed out
+            ({"unexpected": True}, True, "ok"),                             # unexpected data
+            ({"limit": 5, "limit_remaining": "lots"}, True, "ok"),          # unexpected type
+        ]
+        for data, refused, want in cases:
+            self.setUp()
+            if refused:
+                voice._budget["refused_at"] = 0.92
+            with self._key(data), self.assertLogs("voice", "INFO"):
+                voice.log.info("case %s", data)
+                st = voice.status(wait=True)
+            self.assertEqual(st["state"], want, data)
+            if want == "unavailable":
+                self.assertEqual(st["reason"], "budget")
+                self.assertEqual(st["message"], voice.FRIENDLY["voice_denied"])
+
+    def test_budget_is_checked_at_most_once_a_minute(self):
+        with self._key({"limit": 5, "limit_remaining": 2.0}) as k:
+            for _ in range(5):
+                voice.status(wait=True)
+            self.assertEqual(k.call_count, 1)
+            voice._budget["checked"] -= voice.BUDGET_TTL_S + 1
+            voice.status(wait=True)
+            self.assertEqual(k.call_count, 2)
+
+    def test_health_and_status_endpoints_report_budget(self):
+        voice._budget["refused_at"] = 0.92
+        with self._key({"limit": 5, "limit_remaining": 0.92}):
+            st = client.get("/api/voice/status").json()
+            health = client.get("/api/health").json()
+        self.assertEqual((st["state"], st["reason"]), ("unavailable", "budget"))
+        self.assertNotIn("0.92", json.dumps(st))  # no account figures in a public response
+        self.assertEqual(health["voice_status"], "unavailable")
+
+    def test_budget_estimate_never_blocks_a_real_connection_attempt(self):
+        voice._budget.update(known=True, remaining=0.0, checked=time.time())  # status would say unavailable
+        self.assertEqual(voice.status()["state"], "unavailable")
+        with self._refuse(_Refused403Body(403, BUDGET_BODY)):
+            with self.assertRaises(voice.VoiceUnavailable):
+                self._connect()
+        self.assertEqual(self.calls, 1)  # the attempt still reached the provider
+        self.assertEqual(voice._block["code"], "voice_denied")  # and the 300 s pause still applies afterwards
+        self.assertGreater(voice._block["until"] - time.time(), voice.DENIED_PAUSE_S - 5)
+
+    def test_cached_samples_play_while_budget_is_insufficient(self):
+        cache = tempfile.mkdtemp()
+        with open(os.path.join(cache, "marin-en.wav"), "wb") as f:
+            f.write(voice._wav(b"\x01\x00" * 24000))
+        voice._budget.update(known=True, remaining=0.0, checked=time.time())
+        with mock.patch.object(voice, "PREVIEW_DIR", cache), self._refuse(_Refused403Body(403, BUDGET_BODY)):
+            r = client.get("/api/voice/preview", params={"voice_id": "marin", "lang": "en"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.calls, 0)
 
 
 class NoRepeatedQuestions(unittest.TestCase):

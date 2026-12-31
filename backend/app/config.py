@@ -43,6 +43,7 @@ OPENROUTER_REALTIME_MODEL = os.getenv("OPENROUTER_REALTIME_MODEL", "openai/gpt-r
 # gpt-realtime-2.1 rejects input transcription, so student speech is transcribed separately with this STT model.
 OPENROUTER_STT_MODEL = os.getenv("OPENROUTER_STT_MODEL", "mistralai/voxtral-mini-transcribe")
 VOICE_EAGERNESS = os.getenv("VOICE_EAGERNESS", "low")  # semantic VAD: low = waits longest before deciding the student has finished
+VOICE_TURN_GRACE_S = float(os.getenv("VOICE_TURN_GRACE_S", "0.9"))  # pause after a turn ends before Ivy replies; speech inside it continues the same answer
 VOICE_MAX_SECONDS = int(os.getenv("VOICE_MAX_SECONDS", "1200"))
 MOCK_MODE = not TEXT_PROVIDER
 
