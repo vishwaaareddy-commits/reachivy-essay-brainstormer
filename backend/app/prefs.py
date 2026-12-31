@@ -97,6 +97,31 @@ def options() -> dict:
             "voices": VOICES, "default_language": DEFAULT_LANG, "default_voice": DEFAULT_VOICE}
 
 
+# How Ivy opens in a language, so the greeting itself follows the student's choice (English needs no example).
+OPENING_EXAMPLE = {
+    "hinglish": ("Hi! Main Ivy hoon. Hum 8-10 minutes baat karenge. Aap chahein toh kabhi bhi 'let's finish' bolkar conversation "
+                 "end kar sakte hain. Main aapki personal story samajhne aur aapko career options explore karne mein help karungi. "
+                 "Toh pehle batao, abhi aap kya padh rahe ho aur aapko kis subject ya activity mein sabse zyada interest hai?"),
+    "hi": ("नमस्ते! मैं Ivy हूँ। हम लगभग 8-10 minutes बात करेंगे, और आप कभी भी 'let's finish' बोलकर बात खत्म कर सकते हैं। मैं आपकी "
+           "personal story समझने और career options explore करने में मदद करूँगी। तो पहले बताइए, अभी आप क्या पढ़ रहे हैं और आपको किस "
+           "subject या activity में सबसे ज़्यादा मज़ा आता है?"),
+}
+
+
+def coach_language_head(code: str, opening: bool = False) -> str:
+    """Put FIRST in Ivy's instructions: the realtime voice model weighs the start most, and the rules below are in English."""
+    if code == DEFAULT_LANG or code not in LANGUAGES:
+        return ""
+    L = LANGUAGES[code]
+    text = (f"LANGUAGE (most important rule): the student chose {L['name']}. Everything you say or write, including the greeting, "
+            f"every question, follow-up, acknowledgement, career suggestion, explanation and the closing, must be in {L['name']}: "
+            f"{L['style']} The rest of these instructions are written in English only for convenience; never answer in plain "
+            f"English because of that.\n\n")
+    if opening and code in OPENING_EXAMPLE:
+        text += f"Your opening in {L['name']} should sound like this (use the student's name if given): \"{OPENING_EXAMPLE[code]}\"\n\n"
+    return text
+
+
 def coach_language(code: str) -> str:
     """Appended to Ivy's interview instructions. English adds nothing (the original behaviour)."""
     if code == DEFAULT_LANG or code not in LANGUAGES:

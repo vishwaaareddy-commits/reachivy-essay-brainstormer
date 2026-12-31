@@ -503,7 +503,7 @@ async def handle(ws: WebSocket) -> None:
     st = {"ready": False, "seg": None, "coach": "", "coach_saved": False, "frames": 0, "bytes": 0, "peak": 0,
           "win_frames": 0, "audio_out": 0, "resp_audio": 0, "seen": {},
           "speaking": False, "closing": None, "close_sent": False, "complete_sent": False, "held": None, "grace": None, "manual": False, "retried": False, "said": deque(maxlen=3), "play_until": 0.0, "turn_echo": False,
-          "stt": prefs.stt_hint(s), "voice": prefs.voice_of(s)}
+          "stt": prefs.stt_hint(s), "voice": prefs.voice_of(s), "lang": prefs.lang_of(s)}
     log.info("%s relay: client connected, upstream open (model=%s, stt=%s, voice=%s, language=%s)", tag, config.OPENROUTER_REALTIME_MODEL,
              config.OPENROUTER_STT_MODEL, st["voice"], prefs.lang_of(s))
     prebuf: deque = deque(maxlen=750)  # last ~30 s of mic audio (40 ms chunks); LEAD_IN_FRAMES of it start each turn
@@ -542,7 +542,7 @@ async def handle(ws: WebSocket) -> None:
         if st["close_sent"]:
             return
         st["close_sent"] = True
-        await up_send({"type": "response.create", "response": {"instructions": interview.closing_instructions(st["closing"])}})
+        await up_send({"type": "response.create", "response": {"instructions": interview.closing_instructions(st["closing"], st["lang"])}})
 
     async def recheck(n: int):
         """After a student turn: run the backend readiness check and, if the guidance changed, tell the live coach.
@@ -697,6 +697,7 @@ async def handle(ws: WebSocket) -> None:
                     s2, hist2 = await asyncio.to_thread(_load, sid)
                     if s2:
                         st["stt"] = prefs.stt_hint(s2)
+                        st["lang"] = prefs.lang_of(s2)
                         guidance = ai.coach_instructions(s2, hist2, mid_call=True)
                         await up_send({"type": "session.update", "session": {"type": "realtime", "instructions": guidance}})
                         log.info("%s preferences applied mid-call: language=%s", tag, prefs.lang_of(s2))

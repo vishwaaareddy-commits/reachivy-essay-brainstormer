@@ -1097,6 +1097,90 @@ class CareerDiscovery(unittest.TestCase):
             self.assertTrue(has_text(pdf, needle), needle)
 
 
+class HinglishEverywhere(unittest.TestCase):
+    """The chosen language leads Ivy's instructions (the voice model weighs the start most) and reaches the spoken goodbye."""
+
+    def test_language_rule_comes_first_and_the_opening_has_a_hinglish_example(self):
+        sid = client.post("/api/sessions", json={"student_name": "A", "college": "X", "prompt": PROMPT, "language": "hinglish"}).json()["id"]
+        text = ai.coach_instructions(load(sid))
+        self.assertTrue(text.startswith("LANGUAGE (most important rule): the student chose Hinglish"))
+        self.assertIn("Main Ivy hoon", text)  # the opening example
+        self.assertIn("LANGUAGE: The student chose Hinglish", text)  # and still the detailed rule at the end
+        later = ai.coach_instructions(load(sid), started=True)
+        self.assertTrue(later.startswith("LANGUAGE (most important rule)"))
+        self.assertNotIn("Main Ivy hoon", later)  # the example is for the opening only
+        english = ai.coach_instructions(load(new_session({"college": "X", "turns": []})))
+        self.assertTrue(english.startswith("You are Ivy"))  # English unchanged
+        self.assertNotIn("LANGUAGE", english)
+
+    def test_hindi_head_rule_and_text_only_languages_keep_their_rule(self):
+        for code, name in (("hi", "Hindi"), ("mr", "Marathi"), ("te", "Telugu"), ("ta", "Tamil"), ("gu", "Gujarati"), ("bn", "Bengali")):
+            sid = client.post("/api/sessions", json={"student_name": "A", "college": "X", "prompt": PROMPT, "language": code}).json()["id"]
+            self.assertTrue(ai.coach_instructions(load(sid)).startswith(f"LANGUAGE (most important rule): the student chose {name}"), code)
+
+    def test_the_spoken_goodbye_is_in_the_chosen_language(self):
+        self.assertIn("LANGUAGE: The student chose Hinglish", interview.closing_instructions("enough_information", "hinglish"))
+        self.assertNotIn("LANGUAGE", interview.closing_instructions("enough_information", "en"))
+
+    def _goodbye(self, start_lang, switch_to=None):
+        """Runs a call on a 10-answer session; readiness turns 'ready' after one typed answer. Returns the goodbye's instructions."""
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(json.dumps({"type": "session.updated"}))
+        sent, verdict = [], {"v": readiness(challenge="thin")}
+
+        class Upstream:
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+            async def close(self):
+                pass
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await queue.get()
+
+        async def connect():
+            return Upstream()
+
+        sid = new_session(MANALI_FULL)
+        client.patch(f"/api/sessions/{sid}/preferences", json={"language": start_lang})
+        main._voice_starts.clear()
+        for k in [k for k in main._hits if k.startswith("voice:")]:
+            main._hits[k].clear()
+        bye = lambda: [e for e in sent if e["type"] == "response.create" and "Do NOT ask any question" in str(e.get("response"))]
+        with mock.patch.object(voice, "_connect", connect), mock.patch.object(ai, "chat_json", side_effect=lambda *a: verdict["v"]):
+            with client.websocket_connect(f"/api/voice/ws?session_id={sid}", headers={"origin": "http://localhost:3000"}) as ws:
+                while ws.receive_json().get("type") != "ready":
+                    pass
+                time.sleep(0.5)  # the connect-time readiness check: not ready, so no goodbye yet
+                self.assertFalse(bye())
+                if switch_to:
+                    client.patch(f"/api/sessions/{sid}/preferences", json={"language": switch_to})
+                    ws.send_text(json.dumps({"type": "prefs"}))
+                    while ws.receive_json().get("type") != "prefs_applied":
+                        pass
+                verdict["v"] = readiness()
+                ws.send_text(json.dumps({"type": "text", "text": "I also volunteer at a local library on weekends."}))
+                for _ in range(50):
+                    if bye():
+                        break
+                    time.sleep(0.1)
+                ws.send_text(json.dumps({"type": "end"}))
+        self.assertTrue(bye())
+        return bye()[0]["response"]["instructions"]
+
+    def test_relay_goodbye_is_in_hinglish_for_a_hinglish_call(self):
+        self.assertIn("The student chose Hinglish", self._goodbye("hinglish"))
+
+    def test_relay_goodbye_follows_a_mid_call_switch_to_hinglish(self):
+        self.assertIn("The student chose Hinglish", self._goodbye("en", switch_to="hinglish"))
+
+    def test_relay_goodbye_stays_english_for_english(self):
+        self.assertNotIn("LANGUAGE", self._goodbye("en"))
+
+
 class VoicePrefs(unittest.TestCase):
     def _relay(self, sid, messages=()):
         sent = []

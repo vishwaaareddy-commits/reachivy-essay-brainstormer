@@ -143,11 +143,14 @@ def closing_message(reason: str, lang: str = "en") -> str:
             + " I'll now analyse what you told me. You'll be able to review it and correct anything before your essay strategy report.")
 
 
-def closing_instructions(reason: str) -> str:
-    """For a live voice call: a one-off instruction for the final spoken turn."""
+def closing_instructions(reason: str, lang: str = "en") -> str:
+    """For a live voice call: a one-off instruction for the final spoken turn. It replaces the session instructions for that
+    turn, so it carries the student's language itself."""
+    from . import prefs  # lazy: prefs is independent of this module
     lead = "The student asked to finish. " if reason == "student_request" else "The app has decided the interview is complete. "
     return (lead + "Say a warm closing in at most two short sentences: thank them, say you now have enough information, and that you "
-            "will analyse it so they can review it next. Do NOT ask any question and do not invite more answers.")
+            "will analyse it so they can review it next. Do NOT ask any question and do not invite more answers."
+            + prefs.coach_language(lang))
 
 
 def state(s) -> Dict:

@@ -64,8 +64,10 @@ def verdict_is_ready(s) -> bool:
 def coach_instructions(s, history=None, started=False, mid_call=False) -> str:
     from . import interview, prefs  # lazy: interview imports this module
 
-    text = COACH_RULES.format(prompt=s.prompt, limit=s.word_limit, name=s.student_name or "(not given)") + prefs.CAREER_RULES
-    if not (history or started or mid_call):
+    opening = not (history or started or mid_call)
+    text = (prefs.coach_language_head(prefs.lang_of(s), opening=opening)
+            + COACH_RULES.format(prompt=s.prompt, limit=s.word_limit, name=s.student_name or "(not given)") + prefs.CAREER_RULES)
+    if opening:
         text += OPENING
     last = (getattr(s, "answers", None) or {}).get("_readiness") or {}
     gaps = [
