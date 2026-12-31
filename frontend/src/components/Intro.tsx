@@ -1,8 +1,9 @@
 "use client";
 import { useState } from "react";
 import { ArrowRight, BarChart3, BookOpen, Download, FileText, GraduationCap, Loader2, Mic, Play, PlayCircle, ShieldCheck, User } from "lucide-react";
-import { api, SessionData } from "@/lib/api";
+import { api, Prefs, SessionData } from "@/lib/api";
 import { Err, IvyAvatar } from "./Shell";
+import { PrefsPicker } from "./PrefsPicker";
 
 export const DEFAULT_PROMPT =
   "How has your life experience contributed to your personal story—your character, values, perspectives, or skills—and what you want to pursue at (this college)?";
@@ -20,6 +21,7 @@ export function DetailsScreen({ onCreated, resume, onResume, onDiscard }: { onCr
   const [college, setCollege] = useState("");
   const [prompt, setPrompt] = useState(DEFAULT_PROMPT);
   const [limit, setLimit] = useState("350");
+  const [prefs, setPrefs] = useState<Prefs>({ language: "en", voice: "marin" });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const words = Number(limit);
@@ -30,7 +32,7 @@ export function DetailsScreen({ onCreated, resume, onResume, onDiscard }: { onCr
     setBusy(true); setErr("");
     try {
       const finalPrompt = prompt.replace("(this college)", college.trim());
-      onCreated(await api<SessionData>("/api/sessions", "POST", { student_name: name, college, prompt: finalPrompt, word_limit: words }));
+      onCreated(await api<SessionData>("/api/sessions", "POST", { student_name: name, college, prompt: finalPrompt, word_limit: words, ...prefs }));
     } catch (e: any) { setErr(e.message); setBusy(false); }
   }
 
@@ -109,6 +111,9 @@ export function DetailsScreen({ onCreated, resume, onResume, onDiscard }: { onCr
                 </div>
               </div>
               {!limitOk && <p className="mt-2 text-xs text-warn">Choose between 50 and 1000 words.</p>}
+              <div className="mt-4 rounded-lg border border-line bg-mist/40 p-3.5">
+                <PrefsPicker value={prefs} onChange={(p) => setPrefs((x) => ({ ...x, ...p }))} />
+              </div>
               <Err msg={err} />
               <button className="btn-primary btn-lg mt-4 w-full" disabled={busy || !college.trim() || !limitOk}>
                 {busy ? <><Loader2 size={18} className="animate-spin" /> Setting up…</> : <><Play size={16} fill="currentColor" /> Start interview <ArrowRight size={18} /></>}

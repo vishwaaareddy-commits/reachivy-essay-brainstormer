@@ -731,5 +731,344 @@ class Concise(unittest.TestCase):
         self.assertIn(q, report["structure"][0]["details"][0])  # the stored (edited) report is untouched
 
 
+from app import prefs  # noqa: E402
+
+
+def career_reply():
+    return {"interest_stated": True, "primary": {"name": "Data Science", "quote": "I want to study data science"},
+            "paths": [{"name": "Machine Learning", "score": 140, "reason": "r1", "evidence": "I built a model for fun", "basis": "said"},
+                      {"name": "Data Science", "score": 88.6, "reason": "r2", "evidence": "I want to study data science", "basis": "said"},
+                      {"name": "Data Analytics", "score": "x", "reason": "bad score is dropped"}],
+            "strengths": [{"point": "Curiosity", "quote": "I want to study data science"}], "develop": ["Python"], "recommended": "Explore DS.",
+            "alternatives": ["Business Intelligence"], "next_steps": ["Take a statistics course"], "projects": ["Analyse a public dataset"],
+            "to_explore": ["What problems do you want to solve?"], "confidence": "well_supported"}
+
+
+class Preferences(unittest.TestCase):
+    def test_language_and_voice_are_saved_changed_and_resumed(self):
+        r = client.post("/api/sessions", json={"student_name": "A", "college": "X", "prompt": PROMPT, "language": "hinglish", "voice": "cedar"}).json()
+        self.assertEqual(r["preferences"], {"language": "hinglish", "voice": "cedar"})
+        p = client.patch(f"/api/sessions/{r['id']}/preferences", json={"language": "hi"}).json()
+        self.assertEqual(p["preferences"], {"language": "hi", "voice": "cedar"})  # voice untouched
+        self.assertEqual(client.get(f"/api/sessions/{r['id']}").json()["preferences"]["language"], "hi")  # resume keeps it
+        self.assertEqual(client.patch(f"/api/sessions/{r['id']}/preferences", json={"voice": "robot-9"}).status_code, 422)
+        self.assertEqual(client.post("/api/sessions", json={"college": "X", "prompt": PROMPT, "language": "klingon"}).status_code, 422)
+        old = client.post("/api/sessions", json={"college": "X", "prompt": PROMPT}).json()
+        self.assertEqual(old["preferences"], {"language": "en", "voice": "marin"})  # existing sessions default to English + Marin
+
+    def test_options_only_offer_verified_voices_and_honest_language_support(self):
+        o = client.get("/api/preferences/options").json()
+        self.assertEqual({v["id"] for v in o["voices"]}, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})
+        support = {l["code"]: l["voice"] for l in o["languages"]}
+        self.assertEqual(support["en"], "full")
+        self.assertEqual(support["hi"], "full")
+        self.assertEqual(support["ta"], "text")  # speech recognition failed live: typing only, said so in the UI
+        self.assertTrue(all(l["note"] for l in o["languages"] if l["voice"] != "full"))
+
+    def test_language_reaches_coach_analysis_and_report(self):
+        sid = new_session(MANALI)
+        client.patch(f"/api/sessions/{sid}/preferences", json={"language": "hinglish"})
+        text = ai.coach_instructions(load(sid))
+        self.assertIn("LANGUAGE: The student chose Hinglish", text)
+        self.assertIn("Latin (Roman) letters", text)
+        self.assertIn("CAREER DISCOVERY", text)
+        self.assertNotIn("LANGUAGE:", ai.coach_instructions(load(new_session(MANALI))))  # English is unchanged
+        seen = []
+
+        def spy(system, user):
+            seen.append(system)
+            return fake_model(system, user)
+
+        with mock.patch.object(ai, "chat_json", side_effect=spy):
+            client.post(f"/api/sessions/{sid}/analysis")
+            client.post(f"/api/sessions/{sid}/report")
+        for marker in ("analyse a short college-essay interview", "Essay Strategy Report", "career counsellor reviewing"):
+            prompt = next(x for x in seen if marker in x)
+            self.assertIn("Write every string value in Hinglish", prompt, marker)
+        self.assertEqual(client.get(f"/api/sessions/{sid}/report").json()["language"], "hinglish")
+
+
+class CareerDiscovery(unittest.TestCase):
+    def test_mentions(self):
+        self.assertEqual(prefs.career_mention("I am interested in Data Science."), "data science")
+        self.assertEqual(prefs.career_mention("Mujhe Data Science mein interest hai"), "data science")
+        self.assertEqual(prefs.career_mention("I want to become a doctor"), "doctor")
+        self.assertEqual(prefs.career_mention("I want to work in AI"), "artificial intelligence")
+        self.assertIsNone(prefs.career_mention("We went to a music festival in Goa"))
+        self.assertIsNone(prefs.career_mention("My dad was on a business trip"))
+
+    def test_ivy_explains_a_named_field_once(self):
+        sid = new_session({"college": "X", "turns": [["student", "I am interested in Data Science."]]})
+        with mock.patch.object(ai, "chat_text", return_value="Data Science is... What do you enjoy?") as m:
+            client.post(f"/api/sessions/{sid}/chat")
+        self.assertIn('named an interest in "data science"', m.call_args[0][0])
+        say(sid, "I like data science because of numbers.")
+        with mock.patch.object(ai, "chat_text", return_value="What sparked it?") as m:
+            client.post(f"/api/sessions/{sid}/chat")
+        self.assertNotIn("THIS TURN: the student just named", m.call_args[0][0])  # explained once only
+
+    def test_hindi_and_hinglish_finishing(self):
+        for ok in ("bas, khatam karte hain", "Theek hai, bas itna hi", "ठीक है, बस इतना ही।", "ho gaya"):
+            self.assertTrue(interview.wants_to_finish(ok), ok)
+        for no in ("phir sab theek ho gaya aur hum ghar gaye", "Bas stop par humne Ramesh ko dekha"):
+            self.assertFalse(interview.wants_to_finish(no), no)
+        self.assertIn("analysis", interview.closing_message("student_request", "hinglish"))
+
+    def test_career_analysis_is_grounded_and_honest(self):
+        sources = ["I want to study data science because I like finding patterns."]
+        c = reportlib.build_career(career_reply(), sources)
+        self.assertEqual([p["name"] for p in c["paths"]], ["Machine Learning", "Data Science"])  # sorted, bad score dropped
+        self.assertEqual(c["paths"][0]["score"], 100)  # clamped
+        self.assertEqual(c["paths"][0]["basis"], "inferred")  # its quote was never said
+        self.assertEqual(c["paths"][0]["evidence"], "")
+        self.assertEqual(c["paths"][1]["score"], 89)
+        self.assertTrue(c["primary"]["said"])
+        self.assertEqual(c["status"], "well_supported")
+        self.assertIn("not a validated aptitude test", c["note"])
+        thin = reportlib.build_career(career_reply(), ["I like art."])
+        self.assertEqual(thin["status"], "preliminary")  # no real evidence: never shown as well supported
+        none = reportlib.build_career({"interest_stated": False, "paths": [], "to_explore": ["What do you enjoy?"]}, sources)
+        self.assertEqual(none["status"], "insufficient")
+
+    def test_report_pdf_and_edits_include_the_career_analysis(self):
+        sid = new_session({"college": "X", "turns": [["student", "I want to study data science because I like finding patterns."]]})
+
+        def model(system, user):
+            return career_reply() if "career counsellor reviewing" in system else fake_model(system, user)
+
+        with mock.patch.object(ai, "chat_json", side_effect=model):
+            client.post(f"/api/sessions/{sid}/report")
+        r = client.get(f"/api/sessions/{sid}/report").json()
+        self.assertEqual(r["career"]["primary"]["name"], "Data Science")
+        edit = {k: r[k] for k in ("summary", "structure")}
+        self.assertEqual(client.put(f"/api/sessions/{sid}/report", json=edit).status_code, 200)
+        self.assertEqual(client.get(f"/api/sessions/{sid}/report").json()["career"]["primary"]["name"], "Data Science")  # kept
+        car = {**r["career"], "next_steps": ["Join the coding club"]}
+        self.assertEqual(client.put(f"/api/sessions/{sid}/report", json={**edit, "career": car}).status_code, 200)
+        pdf = client.get(f"/api/sessions/{sid}/report.pdf").content
+        for needle in ("Career Interest & Suitability Analysis", "Machine Learning", "100%", "Join the coding club", "not a validated aptitude test"):
+            self.assertTrue(has_text(pdf, needle), needle)
+
+
+class VoicePrefs(unittest.TestCase):
+    def _relay(self, sid, messages=()):
+        sent = []
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(json.dumps({"type": "session.updated"}))
+
+        class Upstream:
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+            async def close(self):
+                pass
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await queue.get()
+
+        async def connect():
+            return Upstream()
+
+        with mock.patch.object(voice, "_connect", connect):
+            with client.websocket_connect(f"/api/voice/ws?session_id={sid}", headers={"origin": "http://localhost:3000"}) as ws:
+                first = ws.receive_json()
+                if first.get("type") == "error":
+                    return sent, first
+                while first.get("type") != "ready":
+                    first = ws.receive_json()
+                for m in messages:
+                    ws.send_text(json.dumps(m))
+                    if m["type"] == "prefs":
+                        while ws.receive_json().get("type") != "prefs_applied":
+                            pass
+                ws.send_text(json.dumps({"type": "end"}))
+        return sent, None
+
+    def test_relay_uses_the_chosen_voice_and_applies_a_language_change_mid_call(self):
+        sid = new_session({"college": "X", "turns": [["student", "I coach chess."], ["assistant", "What was hard?"]]})
+        client.patch(f"/api/sessions/{sid}/preferences", json={"voice": "cedar"})
+        client.patch(f"/api/sessions/{sid}/preferences", json={"language": "en"})
+        main._voice_starts.clear()
+        client.patch(f"/api/sessions/{sid}/preferences", json={"language": "en"})
+        sent, err = self._relay(sid, [{"type": "prefs"}])
+        self.assertIsNone(err)
+        self.assertEqual(sent[0]["session"]["audio"]["output"]["voice"], "cedar")
+        client.patch(f"/api/sessions/{sid}/preferences", json={"language": "hinglish"})
+        main._voice_starts.clear()
+        sent, _ = self._relay(sid, [{"type": "prefs"}])
+        updates = [e for e in sent if e["type"] == "session.update" and "Hinglish" in e["session"].get("instructions", "")]
+        self.assertTrue(updates)  # new language applied without hanging up
+
+    def test_text_only_language_refuses_voice_honestly(self):
+        sid = new_session({"college": "X", "turns": [["student", "I coach chess."]]})
+        client.patch(f"/api/sessions/{sid}/preferences", json={"language": "ta"})
+        main._voice_starts.clear()
+        _, err = self._relay(sid)
+        self.assertIn("not available in Tamil", err["message"])
+
+
+class _Refused(Exception):
+    """Stands in for websockets' InvalidStatus: carries .response.status_code like the real one."""
+
+    def __init__(self, code):
+        super().__init__(f"server rejected WebSocket connection: HTTP {code}")
+        self.response = type("R", (), {"status_code": code})()
+
+
+class VoiceFailures(unittest.TestCase):
+    """The realtime provider refusing or failing must never break typing, leak details, or be hammered with retries."""
+
+    def setUp(self):
+        voice._block.update(code="", until=0.0)
+        voice._preview_failed.clear()
+        main._voice_starts.clear()
+        self.calls = 0
+        self.cache = tempfile.mkdtemp()
+
+    def tearDown(self):
+        voice._block.update(code="", until=0.0)
+        voice._preview_failed.clear()
+
+    def _provider(self, code=None, exc=None):
+        async def connect(*a, **k):
+            self.calls += 1
+            raise exc or _Refused(code)
+        return mock.patch.object(voice.websockets, "connect", connect)
+
+    def _ws_error(self, sid):
+        with client.websocket_connect(f"/api/voice/ws?session_id={sid}", headers={"origin": "http://localhost:3000"}) as ws:
+            return ws.receive_json()
+
+    def test_a_403_is_reported_kindly_not_retried_and_pauses_further_attempts(self):
+        sid = new_session({"college": "X", "turns": [["student", "I coach chess."]]})
+        with self._provider(403), mock.patch.object(voice.asyncio, "sleep", mock.AsyncMock()):
+            first = self._ws_error(sid)
+            again = self._ws_error(sid)
+        self.assertEqual(first["type"], "error")
+        self.assertEqual(first["code"], "voice_denied")
+        self.assertIn("temporarily unavailable", first["message"])
+        for word in ("403", "OpenRouter", "key", "Realtime", "alpha"):
+            self.assertNotIn(word, first["message"])  # no raw provider or credential details for students
+        self.assertGreater(first["retry_after"], 0)
+        self.assertEqual(again["code"], "voice_denied")
+        self.assertEqual(self.calls, 1)  # refused once: the second attempt never reached the provider
+        self.assertEqual(main._voice_starts[sid], 0)  # failed starts do not use up the reconnect allowance
+        st = client.get("/api/voice/status").json()
+        self.assertEqual(st["state"], "unavailable")
+        self.assertEqual(client.get(f"/api/sessions/{sid}").json()["voice_status"]["code"], "voice_denied")
+        self.assertEqual(client.get("/api/health").json()["voice_status"], "unavailable")
+
+    def test_network_failures_are_retried_and_are_not_treated_as_a_refusal(self):
+        sid = new_session({"college": "X", "turns": [["student", "I coach chess."]]})
+        with self._provider(exc=OSError("connection reset")), mock.patch.object(voice.asyncio, "sleep", mock.AsyncMock()):
+            err = self._ws_error(sid)
+        self.assertEqual(err["code"], "voice_network")
+        self.assertIn("Reconnect", err["message"])
+        self.assertEqual(self.calls, 3)  # temporary problems get a few quick retries
+        self.assertEqual(client.get("/api/voice/status").json()["state"], "ok")  # and do not block the next try
+
+    def test_typed_chat_keeps_working_while_voice_is_refused(self):
+        sid = new_session({"college": "X", "turns": [["assistant", "What happened?"], ["student", "I coach chess."]]})
+        with self._provider(403), mock.patch.object(voice.asyncio, "sleep", mock.AsyncMock()):
+            self._ws_error(sid)
+        with mock.patch.object(ai, "chat_text", return_value="What made you start coaching?"), \
+                mock.patch.object(ai, "chat_json", return_value=readiness(challenge="thin")):
+            client.post(f"/api/sessions/{sid}/messages", json={"role": "student", "content": "My cousin asked me to."})
+            r = client.post(f"/api/sessions/{sid}/chat")
+        self.assertEqual(r.status_code, 200)
+        msgs = client.get(f"/api/sessions/{sid}").json()["messages"]
+        self.assertEqual([m["content"] for m in msgs][-2:], ["My cousin asked me to.", "What made you start coaching?"])
+
+    def test_previews_serve_cached_clips_and_fail_without_repeat_requests(self):
+        os.makedirs(self.cache, exist_ok=True)
+        with open(os.path.join(self.cache, "marin-en.wav"), "wb") as f:
+            f.write(voice._wav(b"\x01\x00" * 24000))
+        with mock.patch.object(voice, "PREVIEW_DIR", self.cache), self._provider(403):
+            ok = client.get("/api/voice/preview", params={"voice_id": "marin", "lang": "en"})
+            bad = client.get("/api/voice/preview", params={"voice_id": "cedar", "lang": "en"})
+            again = client.get("/api/voice/preview", params={"voice_id": "sage", "lang": "hi"})
+            status = client.get("/api/voice/status").json()
+        self.assertEqual(ok.status_code, 200)  # an already-cached sample still plays while voice is refused
+        self.assertEqual(ok.headers["content-type"], "audio/wav")
+        self.assertEqual(bad.status_code, 503)
+        self.assertEqual(bad.json()["detail"], "Voice samples are temporarily unavailable.")
+        self.assertIn("Retry-After", bad.headers)
+        self.assertEqual(again.status_code, 503)
+        self.assertEqual(self.calls, 1)  # the refusal pauses requests for every voice
+        self.assertIn("marin-en", status["cached_previews"])
+
+    def test_a_failed_sample_is_not_requested_again_straight_away(self):
+        with mock.patch.object(voice, "PREVIEW_DIR", self.cache), \
+                self._provider(exc=OSError("down")), mock.patch.object(voice.asyncio, "sleep", mock.AsyncMock()):
+            first = client.get("/api/voice/preview", params={"voice_id": "coral", "lang": "en"})
+            calls = self.calls
+            second = client.get("/api/voice/preview", params={"voice_id": "coral", "lang": "en"})
+        self.assertEqual(first.status_code, 503)  # network failure after retries
+        self.assertEqual(second.status_code, 502)
+        self.assertEqual(self.calls, calls)  # no new provider request for the sample that just failed
+        self.assertNotIn("down", second.text)
+
+
+class NoRepeatedQuestions(unittest.TestCase):
+    ECON = "Two bookings gave your help a clear result. What would you like to pursue in the future?"
+
+    def setUp(self):  # the readiness check runs alongside each reply; keep it offline and "not ready"
+        p = mock.patch.object(ai, "chat_json", return_value=readiness(challenge="thin"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_reworded_repeats_are_caught_but_new_questions_are_not(self):
+        earlier = ["You noticed a practical way to help Ramesh. What would you like to pursue in the future?"]
+        self.assertTrue(ai.repeated_question(self.ECON, earlier))
+        self.assertTrue(ai.repeated_question("Nice. What do you hope to pursue in future?", earlier))
+        for new in ("What happened after the listing went online?", "How did Ramesh react when the first booking came?",
+                    "Why did your parents hesitate?", "What did you learn?", "That makes sense."):
+            self.assertFalse(ai.repeated_question(new, earlier), new)
+
+    def test_ivy_sees_the_questions_she_already_asked(self):
+        sid = new_session({"college": "X", "turns": [["assistant", "What would you like to pursue in the future?"],
+                                                      ["student", "I retook his photos the next morning."]]})
+        with mock.patch.object(ai, "chat_text", return_value="How did Ramesh react to the new photos?") as m:
+            client.post(f"/api/sessions/{sid}/chat")
+        system = m.call_args[0][0]
+        self.assertIn("QUESTIONS YOU HAVE ALREADY ASKED", system)
+        self.assertIn("- What would you like to pursue in the future?", system)
+        self.assertIn("did not answer one, do not ask it again straight away", system)
+
+    def test_a_repeat_is_retried_with_the_question_named_and_the_retry_is_checked(self):
+        turns = [["assistant", "You noticed a way to help. What would you like to pursue in the future?"],
+                 ["student", "I retook the photos and wrote the description."]]
+        sid = new_session({"college": "X", "turns": turns})
+        with mock.patch.object(ai, "chat_text", side_effect=[self.ECON, "What happened after the listing went online?"]) as m:
+            r = client.post(f"/api/sessions/{sid}/chat").json()
+        self.assertEqual(r["content"], "What happened after the listing went online?")
+        self.assertIn("YOUR DRAFT REPEATED A QUESTION YOU ALREADY ASKED", m.call_args_list[1][0][0])
+        self.assertIn("What would you like to pursue in the future?", m.call_args_list[1][0][0])
+
+    def test_a_stubborn_repeat_falls_back_to_the_readiness_question(self):
+        sid = new_session({"college": "X", "turns": [["assistant", "What would you like to pursue in the future?"],
+                                                      ["student", "I retook the photos."]]})
+        with SessionLocal() as db:
+            s = db.get(BSession, sid)
+            s.answers = {**(s.answers or {}), "_readiness": {"ready": False, "next_question": "What did Ramesh say when he saw the listing?"}}
+            db.commit()
+        with mock.patch.object(ai, "chat_text", side_effect=[self.ECON, self.ECON]):
+            r = client.post(f"/api/sessions/{sid}/chat").json()
+        self.assertEqual(r["content"], "What did Ramesh say when he saw the listing?")
+
+    def test_career_explanation_is_given_once_per_field(self):
+        sid = new_session({"college": "X", "turns": [["assistant", "What do you enjoy?"], ["student", "I want to study economics."]]})
+        with mock.patch.object(ai, "chat_text", return_value="Economics studies choices. Which part interests you?") as m:
+            client.post(f"/api/sessions/{sid}/chat")
+            client.post(f"/api/sessions/{sid}/messages", json={"role": "student", "content": "I want to study economics, mostly markets."})
+            client.post(f"/api/sessions/{sid}/chat")
+        first, second = (c[0][0] for c in m.call_args_list[:1] + m.call_args_list[-1:])
+        self.assertIn("THIS TURN: the student just named an interest", first)
+        self.assertNotIn("THIS TURN: the student just named an interest", second)
+
+
 if __name__ == "__main__":
     unittest.main()

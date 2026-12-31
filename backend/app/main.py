@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from fastapi.responses import Response
 
-from . import ai, config, interview, report as reportlib, report_pdf, voice
+from . import ai, config, interview, prefs, report as reportlib, report_pdf, voice
 from .db import BSession, Message, Outline, SessionLocal, Strategy, init_db
 
 log = logging.getLogger("reachivy.chat")
@@ -89,6 +89,26 @@ class SessionIn(BaseModel):
     college: str = Field(..., min_length=1, max_length=200)
     prompt: str = Field(..., min_length=5, max_length=1500)
     word_limit: int = Field(350, ge=50, le=1000)
+    language: str = Field(prefs.DEFAULT_LANG, max_length=20)
+    voice: str = Field(prefs.DEFAULT_VOICE, max_length=20)
+
+
+class PrefsIn(BaseModel):
+    language: Optional[str] = Field(None, max_length=20)
+    voice: Optional[str] = Field(None, max_length=20)
+
+
+def _valid_prefs(language: Optional[str], voice: Optional[str]) -> Dict[str, str]:
+    out = {}
+    if language is not None:
+        if language not in prefs.LANGUAGES:
+            raise HTTPException(422, f"Unsupported language: {language}")
+        out["_lang"] = language
+    if voice is not None:
+        if voice not in prefs.VOICE_IDS:
+            raise HTTPException(422, f"Unknown voice: {voice}")
+        out["_voice"] = voice
+    return out
 
 
 class MessageIn(BaseModel):
@@ -128,6 +148,7 @@ def serialize(s: BSession) -> dict:
         "answers": {k: v for k, v in (s.answers or {}).items() if not k.startswith("_")},
         "readiness": (s.answers or {}).get("_readiness"),
         "interview": interview.state(s),
+        "preferences": {"language": prefs.lang_of(s), "voice": prefs.voice_of(s)},
         "analysis": (s.answers or {}).get("_analysis"),
         "report": (s.answers or {}).get("_report"),
         "report_stale": bool((s.answers or {}).get("_report") and (s.answers or {})["_report"].get("seen") != _inputs_hash(s)),
@@ -137,6 +158,7 @@ def serialize(s: BSession) -> dict:
         "outline": outline,
         "mock_mode": config.MOCK_MODE,
         "voice_available": config.VOICE_AVAILABLE,
+        "voice_status": voice.status(),
         "text_provider": config.TEXT_PROVIDER,
     }
 
@@ -149,7 +171,8 @@ def health():
             db.execute(text("select 1"))
     except Exception:
         db_ok = False
-    return {"ok": db_ok, "database": db_ok, "mock_mode": config.MOCK_MODE, "voice_available": config.VOICE_AVAILABLE, "text_provider": config.TEXT_PROVIDER}
+    return {"ok": db_ok, "database": db_ok, "mock_mode": config.MOCK_MODE, "voice_available": config.VOICE_AVAILABLE,
+            "voice_status": voice.status()["state"], "text_provider": config.TEXT_PROVIDER}
 
 
 # ---------- sessions ----------
@@ -160,11 +183,28 @@ def create_session(body: SessionIn, db: Session = Depends(get_db)):
         college=body.college.strip(),
         prompt=body.prompt.strip(),
         word_limit=body.word_limit,
-        answers={},
+        answers=_valid_prefs(body.language, body.voice),
     )
     db.add(s)
     db.commit()
     return serialize(s)
+
+
+@app.get("/api/preferences/options")
+def preference_options():
+    """Languages (with the support level measured for voice) and the realtime voices that were verified to work."""
+    return prefs.options()
+
+
+@app.patch("/api/sessions/{sid}/preferences")
+def set_preferences(sid: str, body: PrefsIn, db: Session = Depends(get_db)):
+    """Change language and/or voice at any point. The conversation and answers are kept; the next reply uses the new language."""
+    load(db, sid)
+    kv = _valid_prefs(body.language, body.voice)
+    if kv:
+        set_meta(sid, **kv)
+    db.expire_all()
+    return serialize(load(db, sid))
 
 
 @app.get("/api/sessions/{sid}")
@@ -229,7 +269,7 @@ def chat(sid: str, body: Optional[ChatIn] = None, db: Session = Depends(get_db))
                 # Speed: the readiness check (~5-8 s) runs alongside Ivy's reply (~3 s) instead of before it.
                 check = _pool.submit(_readiness_in_background, sid)
     if reason:
-        text = interview.closing_message(reason)
+        text = interview.closing_message(reason, prefs.lang_of(s))
     elif config.MOCK_MODE:
         text = f"[MOCK] Let's explore \u201c{focus}\u201d. Is there a real moment of yours that connects to it?" if focus else ai.mock_next_question(s, n_student)
     else:
@@ -239,16 +279,29 @@ def chat(sid: str, body: Optional[ChatIn] = None, db: Session = Depends(get_db))
         try:
             earlier = [m.content for m in s.messages if m.role == "assistant"]
             system = ai.coach_instructions(s, started=bool(earlier))
+            # Career discovery: the first time the student names a field they want to pursue, Ivy explains it this turn.
+            last_said = interview.student_msgs(s)[-1].content if interview.student_msgs(s) else ""
+            field = prefs.career_mention(last_said)
+            explained = (s.answers or {}).get("_careers") or []
+            if field and field not in explained and not focus:
+                system += prefs.career_turn(field)
+                set_meta(sid, _careers=[*explained, field])
             if focus:
                 system += interview.focus_instructions(focus)
                 if hist[-1]["role"] == "assistant":  # the model needs a turn to answer; this one is never saved
                     hist = hist + [{"role": "user", "content": "(The student tapped an idea card. Follow your instructions.)"}]
             t0 = time.time()
             text = ai.chat_text(system, hist)
-            retried = ai.repeats_earlier(text, earlier)
-            if retried:  # one retry; a repeated question makes Ivy look like a form
-                text = ai.chat_text(system + "\n\nYour draft repeated a question you already asked. Ask about something different.", hist)
-            timing = f"reply {time.time() - t0:.1f}s{' (incl. retry)' if retried else ''}"
+            repeated = ai.repeated_question(text, earlier)
+            if repeated:  # one retry, naming the repeat; a repeated question makes Ivy look like a form
+                text = ai.chat_text(system + ai.repeat_fix(repeated), hist)
+                if ai.repeated_question(text, earlier):
+                    # Still the same question: use the readiness check's suggested next question if it is new.
+                    alt = ((s.answers or {}).get("_readiness") or {}).get("next_question") or ""
+                    if alt and not ai.repeated_question(alt, earlier):
+                        text = alt
+                    log.warning("chat %s: retry still repeated an earlier question (%s)", sid[:6], "used readiness question" if text == alt else "kept")
+            timing = f"reply {time.time() - t0:.1f}s{' (incl. retry for repeated question)' if repeated else ''}"
         except Exception as e:
             raise HTTPException(502, str(e))
         if check is not None:
@@ -263,7 +316,7 @@ def chat(sid: str, body: Optional[ChatIn] = None, db: Session = Depends(get_db))
             db.refresh(s)
             reason = interview.stop_reason(s, ready=ai.verdict_is_ready(s))
             if reason:
-                text = interview.closing_message(reason)
+                text = interview.closing_message(reason, prefs.lang_of(s))
             timing += f", then waited {time.time() - t1:.1f}s for readiness ({'done' if verdict else 'still running'})"
         log.info("chat %s turn %d: %s", sid[:6], n_student, timing)
         if not reason and "enough information" in text.lower():
@@ -299,6 +352,29 @@ def suggest(sid: str, db: Session = Depends(get_db)):
         return interview.make_suggestions(s, config.MOCK_MODE)
     except Exception as e:
         raise HTTPException(502, str(e))
+
+
+@app.get("/api/voice/preview", dependencies=[Depends(rate_limit)])
+async def voice_preview(voice_id: str, lang: str = prefs.DEFAULT_LANG):
+    """A short real sample of a voice in a language (generated by the realtime voice once, then cached)."""
+    if not config.VOICE_AVAILABLE:
+        raise HTTPException(503, voice.FRIENDLY["voice_off"])
+    try:
+        wav = await voice.preview(voice_id, lang)
+    except ValueError:
+        raise HTTPException(404, "Unknown voice or language.")
+    except voice.VoiceUnavailable as e:  # the provider refused or is busy: say so plainly, and when to try again
+        raise HTTPException(503, "Voice samples are temporarily unavailable.", headers={"Retry-After": str(max(1, e.retry_after or 30))})
+    except Exception:
+        log.exception("voice preview %s/%s failed", voice_id, lang)
+        raise HTTPException(502, "This voice sample couldn't be loaded right now.", headers={"Retry-After": str(voice.PREVIEW_FAIL_PAUSE_S)})
+    return Response(wav, media_type="audio/wav", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/voice/status")
+def voice_service_status():
+    """Can live voice be tried right now? Never contacts the voice provider; lists the samples that play regardless."""
+    return {**voice.status(), "cached_previews": voice.cached_previews()}
 
 
 @app.websocket("/api/voice/ws")
@@ -965,7 +1041,7 @@ def analysis(sid: str, body: Optional[AnalysisIn] = None, db: Session = Depends(
         data = reportlib.mock_analysis(s.answers or {})
     else:
         try:
-            raw = ai.chat_json(reportlib.ANALYSIS_PROMPT, _context(s))
+            raw = ai.chat_json(reportlib.ANALYSIS_PROMPT + prefs.output_language(prefs.lang_of(s)), _context(s))
         except Exception as e:
             raise HTTPException(502, str(e))
         data = reportlib.build_analysis(raw, _student_sources(s))
@@ -999,16 +1075,25 @@ def make_report(sid: str, db: Session = Depends(get_db)):
         db.refresh(s)
     titles, words = _report_titles(), allocate(s.word_limit)
     seen, sid_strategy = _inputs_hash(s), strategy.get("id")
+    lang_rule = prefs.output_language(prefs.lang_of(s))
     if config.MOCK_MODE:
         data = reportlib.mock_report(s, titles, words, seen, sid_strategy)
+        data["career"] = reportlib.mock_career(s)
     else:
         user = (_context(s) + "\n\nStrategy built earlier (items marked as inference are not facts): "
                 + json.dumps({k: v for k, v in strategy.items() if k not in ("id", "seen")}, ensure_ascii=False))
+        # The career analysis runs alongside the report (no extra waiting); it reads the same interview.
+        career_job = _pool.submit(ai.chat_json, reportlib.CAREER_PROMPT + lang_rule, _context(s))
         try:
-            raw = ai.chat_json(reportlib.REPORT_PROMPT + reportlib.sections_instruction(titles, words), user)
+            raw = ai.chat_json(reportlib.REPORT_PROMPT + reportlib.sections_instruction(titles, words) + lang_rule, user)
         except Exception as e:
             raise HTTPException(502, str(e))
         data = reportlib.build_report(raw, s, _student_sources(s), titles, words, seen, sid_strategy)
+        try:
+            data["career"] = reportlib.build_career(career_job.result(timeout=120), _student_sources(s))
+        except Exception:
+            data["career"] = None  # the report never fails because the career part did
+    data["language"] = prefs.lang_of(s)
     assert data["total_words"] == s.word_limit
     set_meta(sid, _report=data, _phase="report")
     db.refresh(s)
@@ -1048,6 +1133,34 @@ class DirectionIn(BaseModel):
     closing: str = Field("", max_length=2000)
 
 
+class CareerPathIn(BaseModel):
+    name: str = Field("", max_length=80)
+    score: int = Field(0, ge=0, le=100)  # the AI's estimate; the screen shows it read-only
+    reason: str = Field("", max_length=600)
+    evidence: str = Field("", max_length=400)
+    basis: str = Field("inferred", pattern="^(said|inferred)$")
+
+
+class CareerPrimaryIn(BaseModel):
+    name: str = Field("", max_length=80)
+    said: bool = False
+    quote: str = Field("", max_length=400)
+
+
+class CareerIn(BaseModel):
+    status: str = Field("preliminary", pattern="^(insufficient|preliminary|developing|well_supported)$")
+    primary: Optional[CareerPrimaryIn] = None
+    paths: List[CareerPathIn] = Field(default_factory=list, max_length=6)
+    strengths: Lines = Field(default_factory=list)
+    develop: Lines = Field(default_factory=list)
+    recommended: str = Field("", max_length=1200)
+    alternatives: Lines = Field(default_factory=list)
+    next_steps: Lines = Field(default_factory=list)
+    projects: Lines = Field(default_factory=list)
+    to_explore: Lines = Field(default_factory=list)
+    note: str = Field("", max_length=400)
+
+
 class ReportEdit(BaseModel):
     summary: str = Field("", max_length=3000)
     experiences: Lines = Field(default_factory=list)
@@ -1064,6 +1177,7 @@ class ReportEdit(BaseModel):
     improvements: Lines = Field(default_factory=list)
     structure: List[ReportSectionIn] = Field(..., min_length=5, max_length=5)
     recommendations: Lines = Field(default_factory=list)
+    career: Optional["CareerIn"] = None
 
 
 def _stored_report(s: BSession) -> dict:
@@ -1097,6 +1211,14 @@ def edit_report(sid: str, body: ReportEdit, db: Session = Depends(get_db)):
             new[k] = {**(old.get(k) or {}), **sent[k]}
     for k in ("experiences", "lessons", "turning_points", "traits", "values", "skills", "perspectives", "missing", "improvements", "recommendations"):
         new[k] = clean(new.get(k) or [])
+    if sent.get("career") is None:
+        new["career"] = old.get("career")  # never wiped by a client that does not send it
+    else:
+        c = sent["career"]
+        for k in ("strengths", "develop", "alternatives", "next_steps", "projects", "to_explore"):
+            c[k] = clean(c.get(k) or [])
+        c["paths"] = [p for p in c.get("paths") or [] if str(p.get("name") or "").strip()]
+        new["career"] = c
     new["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     set_meta(sid, _report=new)
     return new

@@ -208,6 +208,37 @@ def _running(report):
     return draw
 
 
+class _CareerBars(Flowable):
+    """Horizontal interest-alignment bars: path name, bar, percentage."""
+
+    def __init__(self, paths):
+        super().__init__()
+        self.paths = paths
+        self.row = 19
+
+    def wrap(self, w, h):
+        self.width = w
+        return w, self.row * len(self.paths) + 2
+
+    def draw(self):
+        c, label_w = self.canv, 56 * mm
+        bar_w = self.width - label_w - 16 * mm
+        for i, p in enumerate(self.paths):
+            y = (len(self.paths) - 1 - i) * self.row + 4
+            name = clean(p.get("name") or "")
+            c.setFillColor(INK)
+            c.setFont(SANS_B if i == 0 else SANS, 9)
+            c.drawString(0, y + 2, name if c.stringWidth(name, SANS, 9) < label_w - 4 else name[:34] + "\u2026")
+            c.setFillColor(LAVENDER)
+            c.roundRect(label_w, y, bar_w, 9, 4.5, stroke=0, fill=1)
+            score = max(0, min(100, int(p.get("score") or 0)))
+            c.setFillColor(INDIGO if i == 0 else (GOLD if p.get("basis") == "inferred" else C("#2E6B47")))
+            c.roundRect(label_w, y, max(9, bar_w * score / 100), 9, 4.5, stroke=0, fill=1)
+            c.setFillColor(DEEP)
+            c.setFont(SANS_B, 9)
+            c.drawRightString(self.width, y + 1.5, f"{score}%")
+
+
 class _AllocationBar(Flowable):
     """A single bar split by the five word budgets."""
 
@@ -401,8 +432,43 @@ def render(report: dict) -> bytes:
         if sec.get("to_gather"):
             story += [Paragraph("Still needed from you", S["h2"])] + _bullets(sec["to_gather"])
 
-    # F: next steps
-    story += _head("F", "Recommendations and next steps")
+    # F: career interest & suitability
+    car = report.get("career")
+    if isinstance(car, dict):
+        status = {"insufficient": "Not enough information yet", "preliminary": "Preliminary", "developing": "Developing",
+                  "well_supported": "Well supported by your answers"}.get(car.get("status"), "Preliminary")
+        story += _head("F", "Career Interest & Suitability Analysis", f"Status: {status}. {car.get('note') or ''}")
+        prim = car.get("primary") or {}
+        if prim.get("name"):
+            line = f"<b>Primary career interest:</b> {esc(prim['name'])}"
+            if prim.get("quote"):
+                line += f"<br/><i>You said: \u201c{esc(prim['quote'])}\u201d</i>"
+            story.append(_panel([Paragraph(line, S["p"])]))
+        paths = [p for p in car.get("paths") or [] if str(p.get("name") or "").strip()]
+        if paths:
+            story += [Spacer(1, 8), Paragraph("Interest alignment (estimated from your interview)", S["h2"]), _CareerBars(paths), Spacer(1, 8)]
+            data = [[Paragraph(h, S["th"]) for h in ("PATH", "WHY THIS SCORE", "BASIS")]]
+            for p in paths:
+                why = esc(p.get("reason"))
+                if p.get("evidence"):
+                    why += f"<br/><font color='#6F6A5D'><i>\u201c{esc(p['evidence'])}\u201d</i></font>"
+                data.append([Paragraph(f"{esc(p.get('name'), True)}<br/>{int(p.get('score') or 0)}%", S["cellb"]), Paragraph(why, S["cell"]),
+                             Paragraph("You said" if p.get("basis") == "said" else "Ivy's inference", S["small"])])
+            tb = Table(data, colWidths=[40 * mm, WIDTH - 66 * mm, 26 * mm], repeatRows=1, splitByRow=1, splitInRow=1)
+            tb.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), INDIGO), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, MIST]), ("LINEBELOW", (0, 0), (-1, -1), 0.6, LINE),
+                                    ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+            story.append(tb)
+        if car.get("recommended"):
+            story += [Paragraph("Recommended direction", S["h2"]), Paragraph(esc(car["recommended"]), S["p"])]
+        for title, key in (("Strengths and interests that support the match", "strengths"), ("Skills to develop", "develop"),
+                           ("Alternative career paths", "alternatives"), ("Practical next steps", "next_steps"),
+                           ("Beginner projects", "projects"), ("Still to explore", "to_explore")):
+            if car.get(key):
+                story += _group(title, _bullets(car[key]))
+
+    # G: next steps
+    story += _head("G", "Recommendations and next steps")
     for n, x in enumerate([r for r in report.get("recommendations", []) if str(r).strip()], 1):
         story.append(Paragraph(esc(x), _style("n", 10, 14.5, leftIndent=18, bulletIndent=1, spaceAfter=6,
                                               bulletFontName=SANS_B, bulletColor=INDIGO), bulletText=f"{n}."))

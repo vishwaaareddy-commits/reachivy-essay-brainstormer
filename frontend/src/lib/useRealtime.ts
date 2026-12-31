@@ -5,6 +5,9 @@ import { Msg, WS_BASE } from "./api";
 const dbg = (...a: unknown[]) => console.info("[voice]", ...a); // browser-side stage log (never logs transcript text)
 
 export type VoiceStatus = "idle" | "connecting" | "live" | "ended" | "error";
+/** The server said voice cannot start for now (refused, busy or not set up): not worth retrying until `until`. */
+export type VoiceBlock = { code: string; message: string; until: number };
+const BLOCKING = new Set(["voice_denied", "voice_busy", "voice_off"]);
 
 // Downsamples the microphone to 24 kHz mono PCM16 in 40 ms frames (runs on the audio thread).
 const WORKLET = `
@@ -40,6 +43,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
   const [status, setStatus] = useState<VoiceStatus>("idle");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [blocked, setBlocked] = useState<VoiceBlock | null>(null);
   const [muted, setMuted] = useState(false);
   const [level, setLevel] = useState(0);
   const [activity, setActivity] = useState<"idle" | "listening" | "thinking" | "speaking">("idle");
@@ -160,7 +164,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
       const sock = new WebSocket(`${WS_BASE}/api/voice/ws?session_id=${encodeURIComponent(sessionId)}`);
       sock.binaryType = "arraybuffer";
       ws.current = sock;
-      let gotReady = false;
+      let gotReady = false, lastCode = "";
       n.port.onmessage = (ev) => {
         const buf = ev.data as ArrayBuffer;
         const i16 = new Int16Array(buf);
@@ -174,6 +178,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
         if (ev.data instanceof ArrayBuffer) { playPcm(ev.data); return; }
         let e: any;
         try { e = JSON.parse(ev.data); } catch { return; }
+        if (e.type === "error") lastCode = e.code || "";
         switch (e.type) {
           case "ready":
             gotReady = true; live.current = true; setStatus("live");
@@ -208,7 +213,12 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
           case "coach": dbg("coach line received"); onMessage({ id: e.id, role: "assistant", content: e.text }); break;
           case "complete": dbg("server says the interview is complete:", e.reason); completeRef.current?.(e.reason || "enough_information"); break;
           case "limit": stop("The voice time limit was reached. Press Reconnect to continue, or type."); break;
-          case "error": dbg("server error:", e.message); setError(e.message || "Voice error"); break;
+          case "error":
+            dbg("server error:", e.code || "", e.message);
+            if (BLOCKING.has(e.code)) setBlocked({ code: e.code, message: e.message, until: Date.now() + (e.retry_after || 60) * 1000 });
+            else setError(e.message || "Voice error");
+            break;
+          case "prefs_applied": dbg("language updated mid-call:", e.language); break;
           case "closed": resolveClosed.current?.(); break;
         }
       };
@@ -219,7 +229,7 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
         resolveClosed.current?.();
         teardownAudio();
         setStatus((s) => (s === "connecting" ? "error" : s === "live" ? "ended" : s));
-        if (!gotReady) setError((m) => m || "The voice connection could not be started.");
+        if (!gotReady) setError((m) => m || (BLOCKING.has(lastCode) ? "" : "The voice connection could not be started."));
         else if (!ending.current) // dropped by the network or the server, not by the student
           setNotice((m) => m || "The voice connection was lost. Everything said so far is saved: press Reconnect, or keep typing.");
         ws.current = null;
@@ -256,6 +266,13 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
     return true;
   }, []);
 
+  /** The student changed language mid-call: the server reloads the preferences and updates Ivy without hanging up. */
+  const sendPrefs = useCallback(() => {
+    if (ws.current?.readyState !== 1 || !live.current) return false;
+    ws.current.send(JSON.stringify({ type: "prefs" }));
+    return true;
+  }, []);
+
   /** "I'm done speaking": ends the student's turn manually if automatic turn detection did not. */
   const commitTurn = useCallback(() => {
     if (ws.current?.readyState !== 1 || !live.current) return false;
@@ -267,5 +284,5 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
   /** Resolves once the server has saved the last transcript lines (call after stop(), before extraction). */
   const flush = useCallback(async () => { await closing.current; }, []);
 
-  return { status, error, notice, muted, activity, level, start, stop, toggleMute, sendText, sendFocus, commitTurn, flush };
+  return { status, error, notice, muted, activity, level, blocked, setBlocked, start, stop, toggleMute, sendText, sendFocus, sendPrefs, commitTurn, flush };
 }

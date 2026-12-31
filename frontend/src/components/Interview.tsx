@@ -1,10 +1,11 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2, Clock, Keyboard, Lightbulb, Loader2, Mic, RefreshCw, Send, Square } from "lucide-react";
-import { api, Msg, SessionData, Suggestions } from "@/lib/api";
+import { api, Msg, Prefs, SessionData, Suggestions, VoiceState } from "@/lib/api";
 import { useRealtime } from "@/lib/useRealtime";
 import { Err, IvyAvatar } from "./Shell";
 import { VoicePanel } from "./VoicePanel";
+import { PrefsPicker, usePrefOptions } from "./PrefsPicker";
 
 const TARGET = 8; // answers the progress bar is measured against (the interview may finish sooner)
 const AUTO_MOVE_S = 5;
@@ -38,6 +39,37 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
   }), []);
   const v = useRealtime(session.id, add, (reason) => setComplete((c) => c ?? reason));
   const live = v.status === "live", connecting = v.status === "connecting";
+  const [prefs, setPrefs] = useState<Prefs>(session.preferences ?? { language: "en", voice: "marin" });
+  const opts = usePrefOptions();
+  const langOpt = opts?.languages.find((l) => l.code === prefs.language);
+  // Voice refused or busy (from the server's status, or from a failed start): show it as unavailable, keep typing.
+  const block = v.blocked;
+  const voiceOk = session.voice_available && langOpt?.voice !== "text" && !block;
+  const [rechecking, setRechecking] = useState(false);
+  const applyStatus = useCallback((st?: VoiceState) => {
+    if (st?.state === "unavailable") v.setBlocked({ code: st.code, message: st.message, until: Date.now() + st.retry_after * 1000 });
+    else v.setBlocked(null);
+  }, [v.setBlocked]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (session.voice_status) applyStatus(session.voice_status); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Asks our server whether voice can be tried again. This never contacts the voice provider itself. */
+  async function recheckVoice() {
+    setRechecking(true);
+    try { applyStatus(await api<VoiceState>("/api/voice/status")); } catch {}
+    setRechecking(false);
+  }
+
+  /** Change language or voice mid-interview. History and answers stay; the next reply uses the new choice. */
+  async function changePrefs(p: Partial<Prefs>) {
+    const next = { ...prefs, ...p };
+    setPrefs(next); setErr("");
+    try { await api(`/api/sessions/${session.id}/preferences`, "PATCH", p); }
+    catch (e: any) { setErr(e.message); return; }
+    if (!(live || connecting)) return;
+    const lo = opts?.languages.find((l) => l.code === next.language);
+    if (p.language && lo?.voice === "text") { v.stop(`Voice isn't available in ${lo.name}. Keep going by typing; Ivy will reply in ${lo.name}.`); return; }
+    if (p.voice) { v.stop(); await v.flush(); v.start(); return; } // the provider fixes the voice per call: reconnect, same conversation
+    if (p.language) v.sendPrefs(); // language changes apply live, without hanging up
+  }
 
   const answers = msgs.filter((m) => m.role === "student" && m.content !== "\u2026").length;
   const questionAt = msgs.map((m) => m.role).lastIndexOf("assistant");
@@ -100,8 +132,13 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
     setBusy(false);
   }
   useEffect(() => {
-    if (!session.voice_available && session.messages.length === 0 && !complete && !greeted.current) { greeted.current = true; coachTurn(); }
+    const noVoice = !session.voice_available || session.voice_status?.state === "unavailable";
+    if (noVoice && session.messages.length === 0 && !complete && !greeted.current) { greeted.current = true; coachTurn(); }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Voice was refused before anything was said: begin the typed conversation instead of leaving an empty chat.
+  useEffect(() => {
+    if (block && msgs.length === 0 && !busy && !complete && !greeted.current) { greeted.current = true; coachTurn(); }
+  }, [block]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function send(e?: React.FormEvent) {
     e?.preventDefault();
@@ -145,7 +182,9 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
     <section className="shell grid gap-5 py-5 lg:grid-cols-[minmax(0,1fr)_360px] lg:grid-rows-[auto_1fr]">
       {/* desktop: chat on the left, voice and progress beside it. Mobile: voice, chat, then progress. */}
       <div className="lg:col-start-2 lg:row-start-1">
-        <VoicePanel v={v} available={session.voice_available} mock={session.mock_mode} busy={busy || !!complete} />
+        <VoicePanel v={v} available={voiceOk} mock={session.mock_mode} busy={busy || !!complete}
+          unavailableNote={block ? block.message : session.voice_available && langOpt?.voice === "text" ? langOpt.note : ""}
+          blocked={!!block && session.voice_available && langOpt?.voice !== "text"} onRecheck={recheckVoice} rechecking={rechecking} />
       </div>
       <div className="order-last self-start lg:order-none lg:col-start-2 lg:row-start-2">
         <div className="card p-5">
@@ -182,7 +221,7 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
             <h1 className="flex items-center gap-2 font-serif text-xl font-bold text-deep">Ivy <span className="pill border border-gold/40 bg-gold-soft font-sans text-gold-dark">Essay counsellor</span></h1>
             <p className="truncate text-xs text-muted">{status} · voice and text share this conversation</p>
           </div>
-          {session.voice_available && !complete && started && (
+          {voiceOk && !complete && started && (
             <div className="hidden shrink-0 rounded-xl bg-mist p-1 sm:flex" role="group" aria-label="Answer by voice or by typing">
               <button type="button" aria-pressed={live || connecting} onClick={() => { if (!live && !connecting) v.start(); }} disabled={busy && !live}
                 className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${live || connecting ? "bg-white text-brand shadow-soft" : "text-muted hover:text-ink"}`}>
@@ -196,6 +235,12 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
           )}
         </div>
 
+        {!complete && (
+          <div className="border-b border-line bg-mist/50 px-5 py-2">
+            <PrefsPicker compact value={prefs} onChange={changePrefs} voiceEnabled={session.voice_available} disabled={busy || connecting} />
+          </div>
+        )}
+
         <div ref={logRef} className="flex-1 space-y-5 overflow-y-auto bg-paper/70 px-4 py-6 sm:px-6" role="log" aria-live="polite" aria-label="Conversation with Ivy">
           {msgs.length === 0 && !waiting && (
             <div className="mx-auto max-w-lg animate-rise py-10 text-center">
@@ -205,14 +250,14 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
               <h2 className="display mt-5 text-3xl">Ready when you are{session.student_name ? `, ${session.student_name.split(" ")[0]}` : ""}</h2>
               <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-muted">How would you like to begin? You can switch between speaking and typing at any time.</p>
               <div className="mt-6 grid gap-3 sm:grid-cols-2">
-                {session.voice_available && (
+                {voiceOk && (
                   <button className="group rounded-xl border border-brand/40 bg-cream p-4 text-left shadow-card transition hover:border-brand hover:bg-brand-soft/50 disabled:opacity-50" onClick={() => v.start()} disabled={connecting || busy}>
                     <span className="icon-tile h-10 w-10 rounded-full bg-brand text-white"><Mic size={18} /></span>
                     <b className="mt-3 block text-sm">Start with voice</b>
                     <span className="text-xs text-muted">Talk naturally; Ivy listens and replies aloud.</span>
                   </button>
                 )}
-                <button className={`group rounded-xl border border-line bg-cream p-4 text-left shadow-card transition hover:border-gold/60 hover:bg-gold-soft/40 disabled:opacity-50 ${session.voice_available ? "" : "sm:col-span-2"}`} onClick={() => { v.stop(); coachTurn(); }} disabled={busy || connecting}>
+                <button className={`group rounded-xl border border-line bg-cream p-4 text-left shadow-card transition hover:border-gold/60 hover:bg-gold-soft/40 disabled:opacity-50 ${voiceOk ? "" : "sm:col-span-2"}`} onClick={() => { v.stop(); coachTurn(); }} disabled={busy || connecting}>
                   <span className="icon-tile h-10 w-10 rounded-full bg-gold-soft text-gold-dark"><Keyboard size={18} /></span>
                   <b className="mt-3 block text-sm">Start by typing</b>
                   <span className="text-xs text-muted">Write your answers at your own pace.</span>

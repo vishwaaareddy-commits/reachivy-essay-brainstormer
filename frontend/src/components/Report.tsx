@@ -1,20 +1,20 @@
 "use client";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Download, Loader2, Plus, Printer, RefreshCw, Save, Scale, Trash2, X } from "lucide-react";
-import { api, Direction, downloadReportPdf, Report, ReportSection, SessionData } from "@/lib/api";
+import { api, Career, Direction, downloadReportPdf, Report, ReportSection, SessionData } from "@/lib/api";
 import { Err, Logo, LogoMark } from "./Shell";
 
 // One brand tone per essay section (forest greens, then golds); TEXT keeps the numbers readable on each.
 const SHADES = ["bg-[#123D2B]", "bg-[#2E6B47]", "bg-[#6B8F5E]", "bg-[#C99424]", "bg-[#9E7215]"];
 const TEXT = ["text-white", "text-white", "text-white", "text-[#252820]", "text-white"];
-const SECTIONS: [string, string][] = [["a", "Interview overview"], ["b", "Recommended story"], ["c", "Personal insights"], ["d", "Essay direction"], ["e", "Five-section breakdown"], ["f", "Next steps"]];
+const SECTIONS: [string, string][] = [["a", "Interview overview"], ["b", "Recommended story"], ["c", "Personal insights"], ["d", "Essay direction"], ["e", "Five-section breakdown"], ["f", "Career analysis"], ["g", "Next steps"]];
 const DIRECTION: [keyof Direction, string][] = [
   ["opening", "Suggested opening"], ["narrative", "Narrative direction"], ["key_message", "Key message"],
   ["college_connection", "College connection"], ["closing", "Closing reflection"],
 ];
 const fmtDate = (iso: string) => { try { return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" }); } catch { return ""; } };
 const EDITABLE = ["summary", "experiences", "lessons", "turning_points", "traits", "values", "skills", "perspectives", "themes", "recommended",
-  "direction", "missing", "improvements", "structure", "recommendations"] as const;
+  "direction", "missing", "improvements", "structure", "recommendations", "career"] as const;
 
 /** A textarea that grows with its text, so nothing is hidden behind a scrollbar. Prints as plain text. */
 function Area({ value, onChange, label, placeholder, className = "" }: { value: string; onChange: (v: string) => void; label: string; placeholder?: string; className?: string }) {
@@ -75,6 +75,66 @@ function Block({ id, letter, title, hint, children }: { id: string; letter: stri
       </div>
       <div className="mt-6 space-y-6">{children}</div>
     </div>
+  );
+}
+
+const STATUS: Record<string, [string, string]> = {
+  insufficient: ["Not enough information yet", "bg-warn-soft text-warn"], preliminary: ["Preliminary", "bg-gold-soft text-gold-dark"],
+  developing: ["Developing", "bg-brand-soft text-brand"], well_supported: ["Well supported by your answers", "bg-ok-soft text-ok"],
+};
+
+/** Section F: career interest and suitability. Scores are the AI's estimate from the interview (read-only); text is editable. */
+function CareerSection({ c, onChange }: { c: Career; onChange: (c: Career) => void }) {
+  const set = (patch: Partial<Career>) => onChange({ ...c, ...patch });
+  const [label, tone] = STATUS[c.status] ?? STATUS.preliminary;
+  return (
+    <Block id="sec-f" letter="F" title="Career Interest & Suitability Analysis" hint="Built from what you said in the interview. Edit anything that is not right for you.">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`pill ${tone}`}>{label}</span>
+        <p className="text-xs text-muted">{c.note}</p>
+      </div>
+      {c.primary?.name && (
+        <div className="rounded-r-xl border border-l-[3px] border-line border-l-brand bg-brand-soft/40 p-4">
+          <p className="label">Primary career interest</p>
+          <p className="font-serif text-[26px] font-bold leading-tight text-deep">{c.primary.name}</p>
+          {c.primary.quote && <p className="mt-1 font-serif text-base italic text-ink/80">You said: &ldquo;{c.primary.quote}&rdquo;</p>}
+        </div>
+      )}
+      {c.paths.length > 0 && (
+        <div>
+          <p className="label">Interest alignment, estimated from your interview</p>
+          <ul className="space-y-4">
+            {c.paths.map((p, i) => (
+              <li key={i} className="rounded-xl border border-line bg-white p-3.5">
+                <div className="flex items-center gap-3">
+                  <span className={`w-40 shrink-0 truncate text-sm sm:w-52 ${i === 0 ? "font-bold text-deep" : "font-semibold text-ink"}`}>{p.name}</span>
+                  <div className="h-3 flex-1 overflow-hidden rounded-full bg-mist" role="meter" aria-label={`${p.name} interest alignment`} aria-valuenow={p.score} aria-valuemin={0} aria-valuemax={100}>
+                    <div className={`h-full rounded-full ${i === 0 ? "bg-brand" : p.basis === "said" ? "bg-ok" : "bg-gold"}`} style={{ width: `${Math.max(3, p.score)}%` }} />
+                  </div>
+                  <span className="w-11 shrink-0 text-right font-serif text-xl font-bold tabular-nums text-deep">{p.score}%</span>
+                </div>
+                <div className="mt-2 flex flex-wrap items-start gap-2">
+                  <span className={`pill mt-2 ${p.basis === "said" ? "bg-ok-soft text-ok" : "bg-gold-soft text-gold-dark"}`}>{p.basis === "said" ? "You said" : "Ivy\u2019s reading"}</span>
+                  <div className="min-w-0 flex-1"><Area label={`Why ${p.name}`} value={p.reason} onChange={(v) => set({ paths: c.paths.map((x, j) => (j === i ? { ...x, reason: v } : x)) })} /></div>
+                </div>
+                {p.evidence && <p className="ml-1 mt-1 font-serif text-sm italic text-muted">&ldquo;{p.evidence}&rdquo;</p>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {(c.recommended || c.status !== "insufficient") && (
+        <div><p className="label">Recommended career direction</p><Area label="Recommended career direction" value={c.recommended} onChange={(v) => set({ recommended: v })} /></div>
+      )}
+      <div className="grid gap-6 xl:grid-cols-2">
+        <Lines title="Strengths and interests that support the match" value={c.strengths} onChange={(v) => set({ strengths: v })} />
+        <Lines title="Skills to develop" value={c.develop} onChange={(v) => set({ develop: v })} />
+        <Lines title="Alternative career paths" value={c.alternatives} onChange={(v) => set({ alternatives: v })} />
+        <Lines title="Practical next steps" value={c.next_steps} onChange={(v) => set({ next_steps: v })} />
+        <Lines title="Beginner projects" value={c.projects} onChange={(v) => set({ projects: v })} />
+        <Lines title="Still to explore" value={c.to_explore} onChange={(v) => set({ to_explore: v })} />
+      </div>
+    </Block>
   );
 }
 
@@ -395,7 +455,9 @@ export function ReportStage({ session, draft, onDraft, onSaved, onBack, onRegen,
           ))}
         </Block>
 
-        <Block id="sec-f" letter="F" title="Recommendations and next steps">
+        {r.career && <CareerSection c={r.career} onChange={(career) => upd({ career })} />}
+
+        <Block id="sec-g" letter="G" title="Recommendations and next steps">
           <Lines title="Recommendations" value={r.recommendations} onChange={(v) => upd({ recommendations: v })} />
           <div className="grid gap-6 xl:grid-cols-2">
             <Lines title="How to strengthen the essay" value={r.improvements} onChange={(v) => upd({ improvements: v })} />

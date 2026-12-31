@@ -20,7 +20,7 @@ WHAT THE INTERVIEW COLLECTS (private checklist, never read it out; skip anything
 3. A challenge, decision or important moment.
 4. What they learned.
 5. How it shaped their character, values, perspective or skills.
-6. What they want to pursue in future.
+6. What they want to pursue in future (once, after the experience itself has been explored, unless they bring it up first).
 7. Why this experience matters to their story.
 Ask ONLY what is relevant to their previous answers. Do not force every item: one answer often covers several, so credit them all.
 
@@ -67,9 +67,9 @@ def verdict_is_ready(s) -> bool:
 
 
 def coach_instructions(s, history=None, started=False, mid_call=False) -> str:
-    from . import interview  # lazy: interview imports this module
+    from . import interview, prefs  # lazy: interview imports this module
 
-    text = COACH_RULES.format(prompt=s.prompt, limit=s.word_limit, name=s.student_name or "(not given)")
+    text = COACH_RULES.format(prompt=s.prompt, limit=s.word_limit, name=s.student_name or "(not given)") + prefs.CAREER_RULES
     if not (history or started or mid_call):
         text += OPENING
     last = (getattr(s, "answers", None) or {}).get("_readiness") or {}
@@ -107,7 +107,7 @@ def coach_instructions(s, history=None, started=False, mid_call=False) -> str:
             "introduction or re-ask things already answered; briefly acknowledge where you left off, then ask about "
             "the most important thing still missing.\n--- EARLIER TRANSCRIPT ---\n" + transcript_text(history[-60:]) + "\n--- END ---"
         )
-    return text
+    return text + prefs.coach_language(prefs.lang_of(s))  # last, so it is the freshest instruction
 
 
 # ---- Grounding: is a quote really something the student said? ----
@@ -232,16 +232,42 @@ def transcript_text(msgs) -> str:
     return "\n".join(("Student: " if m.role == "student" else "Coach: ") + m.content for m in msgs)
 
 
-def repeats_earlier(question: str, earlier: List[str]) -> bool:
-    """True when Ivy's new question is nearly word for word one she already asked."""
-    def last_question(t: str) -> set:
-        parts = [p for p in re.split(r"(?<=[.!?])\s+", str(t).strip()) if p.endswith("?")]
-        return set(norm(parts[-1]).split()) if parts else set()
+_FILLER = set("what which who whom how why when where would could can do does did done you your yours to in on at of the a an is was "
+               "are were that this it its me my tell about and or for with there have has had be been any some one more anything "
+               "something really else so like just maybe".split())
 
-    new = last_question(question)
-    if len(new) < 4:
-        return False
-    return any(old and len(new & old) / len(new | old) >= 0.75 for old in map(last_question, earlier))
+
+def last_question(t: str) -> str:
+    """The final question in one of Ivy's turns ('' if the turn asked none)."""
+    parts = [p for p in re.split(r"(?<=[.!?\u0964])\s+", str(t).strip()) if p.rstrip().endswith("?")]
+    return parts[-1].strip() if parts else ""
+
+
+def repeated_question(text: str, earlier: List[str]) -> str:
+    """The earlier question Ivy's new turn repeats, word for word or in different words; '' if it asks something new."""
+    new = last_question(text)
+    words = set(norm(new).split())
+    content = {w for w in words if w not in _FILLER and len(w) > 2}
+    for old in filter(None, map(last_question, earlier)):
+        ow = set(norm(old).split())
+        oc = {w for w in ow if w not in _FILLER and len(w) > 2}
+        if len(words) >= 4 and len(words & ow) / len(words | ow) >= 0.75:
+            return old  # nearly the same sentence
+        if len(content) >= 2 and len(content & oc) / len(content | oc) >= 0.66:
+            return old  # same question, reworded ("What would you like to pursue in the future?" / "What do you hope to pursue in future?")
+    return ""
+
+
+def repeats_earlier(question: str, earlier: List[str]) -> bool:
+    return bool(repeated_question(question, earlier))
+
+
+def repeat_fix(question: str) -> str:
+    """Extra instruction for the one retry after a draft repeated an earlier question."""
+    q = " ".join(question.replace('"', "'").split())[:200]
+    return (f'\n\nYOUR DRAFT REPEATED A QUESTION YOU ALREADY ASKED: "{q}". Do not ask it again in any wording. If the student '
+            "has answered it, use that answer. Ask ONE different, natural follow-up about something specific in the student's "
+            "latest answer instead.")
 
 
 # ---- Mock mode (no API key): clearly labelled in the UI ----

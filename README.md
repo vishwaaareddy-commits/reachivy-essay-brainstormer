@@ -65,3 +65,25 @@ Without an API key the backend runs in clearly bannered **MOCK MODE**: scripted 
 - No auth: sessions are identified by an unguessable ID only. Rate limiting is in-memory per IP.
 - The PDF uses built-in fonts, so non-Latin characters (for example Devanagari) print as "?".
 - Browser needs microphone permission for voice; use Chrome or Edge.
+
+## Languages, voices and career discovery
+
+Students choose a conversation language and Ivy's voice on the details screen, and can change both during the interview
+(stored with the session as `_lang` / `_voice`; no schema change). Support levels were measured live with the existing
+OpenRouter models (realtime voice `openai/gpt-realtime-2.1`, speech recognition `mistralai/voxtral-mini-transcribe`):
+
+| Language | Text chat, analysis, report, PDF | Ivy speaks | Student's speech understood |
+|---|---|---|---|
+| English, Hindi | yes | yes | yes (verified) |
+| Hinglish | yes (Roman script) | yes | yes, but transcribed in Devanagari |
+| Marathi, Telugu | yes | yes | approximate (beta) |
+| Tamil, Gujarati, Bengali | yes | yes | not reliable: voice input is not offered |
+
+Voices: marin (default), cedar, coral, sage, shimmer, alloy, ash, ballad, echo, verse. All were verified to produce audio;
+previews are real clips generated once per voice and language and cached in `backend/.cache/voice-previews/`. Changing
+the language mid-call updates Ivy live; changing the voice reconnects the call (the provider fixes the voice per session).
+
+When a student names a field (e.g. Data Science), Ivy explains it simply, names related paths and how they differ, and
+asks what they enjoy. The report adds **F. Career Interest & Suitability Analysis**: alignment percentages estimated from
+the student's own words (not an aptitude test), evidence marked "You said" or "Ivy's reading", and a preliminary status
+when evidence is thin.

@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import time
 import wave
@@ -26,7 +27,7 @@ import httpx
 import websockets
 from fastapi import HTTPException, WebSocket
 
-from . import ai, config, interview
+from . import ai, config, interview, prefs
 from .db import BSession, Message, SessionLocal
 
 log = logging.getLogger("voice")
@@ -100,7 +101,7 @@ def _loud(pcm: bytes) -> bool:
     return _rms(pcm) > 120
 
 
-def _stt(pcm: bytes) -> str:
+def _stt(pcm: bytes, lang: Optional[str] = None) -> str:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -111,7 +112,7 @@ def _stt(pcm: bytes) -> str:
         f"{config.OPENROUTER_BASE}/audio/transcriptions",
         headers={"Authorization": f"Bearer {config.OPENROUTER_API_KEY}"},
         files={"file": ("turn.wav", buf.getvalue(), "audio/wav")},
-        data={"model": config.OPENROUTER_STT_MODEL},
+        data={"model": config.OPENROUTER_STT_MODEL, **({"language": lang} if lang else {})},  # hint only where the model accepts it
         timeout=45,
     )
     if r.status_code >= 400:
@@ -120,26 +121,151 @@ def _stt(pcm: bytes) -> str:
 
 
 # ---------- upstream connection ----------
+# What students see when voice cannot start. Provider details (status codes, account messages) go to the server log only.
+FRIENDLY = {
+    "voice_denied": "Voice is temporarily unavailable. You can keep going by typing; everything you've said is saved.",
+    "voice_busy": "Voice is busy right now. Try again in a minute, or keep going by typing.",
+    "voice_network": "We couldn't reach the voice service just now. Press Reconnect to try again, or keep going by typing.",
+    "voice_off": "Voice isn't available on this server. You can keep going by typing.",
+}
+# A refusal (401/402/403) will not fix itself in seconds: stop contacting the provider for a while instead of retrying.
+DENIED_PAUSE_S = 300
+BUSY_PAUSE_S = 60
+_block = {"code": "", "until": 0.0}
+
+
+class VoiceUnavailable(RuntimeError):
+    """Voice could not start. `code` says why (denied, busy, network); str() is safe to show to a student."""
+
+    def __init__(self, code: str, retry_after: int = 0):
+        super().__init__(FRIENDLY[code])
+        self.code, self.retry_after = code, retry_after
+
+
+def status() -> dict:
+    """Whether live voice (and new voice previews) can be tried right now, without contacting the provider."""
+    if not config.VOICE_AVAILABLE:
+        return {"state": "off", "code": "voice_off", "message": FRIENDLY["voice_off"], "retry_after": 0}
+    left = int(_block["until"] - time.time())
+    if _block["code"] and left > 0:
+        return {"state": "unavailable", "code": _block["code"], "message": FRIENDLY[_block["code"]], "retry_after": left}
+    return {"state": "ok", "code": "", "message": "", "retry_after": 0}
+
+
+def _pause(code: str, secs: int, detail: str) -> VoiceUnavailable:
+    _block.update(code=code, until=time.time() + secs)
+    log.warning("realtime voice refused (%s): pausing voice for %ds. %s", code, secs, detail)
+    return VoiceUnavailable(code, secs)
+
+
 async def _connect():
+    st = status()
+    if st["state"] == "unavailable":  # refused recently: answer at once, without another request to the provider
+        raise VoiceUnavailable(st["code"], st["retry_after"])
     kw = "additional_headers" if "additional_headers" in inspect.signature(websockets.connect).parameters else "extra_headers"
     url = f"{config.OPENROUTER_REALTIME_URL}?model={config.OPENROUTER_REALTIME_MODEL}"
     last = "unknown"
     for attempt in range(3):
         try:
-            return await websockets.connect(
+            up = await websockets.connect(
                 url, **{kw: {"Authorization": f"Bearer {config.OPENROUTER_API_KEY}"}}, max_size=None, open_timeout=12
             )
-        except Exception as e:  # the alpha endpoint occasionally 503s or times out: retry
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            if status == 402:
-                raise RuntimeError("Your OpenRouter balance is too low to open a realtime session (about $1 is needed).")
-            if status == 403:
-                raise RuntimeError("This OpenRouter key does not have access to the Realtime (alpha) API (403).")
-            if status == 429:
-                raise RuntimeError("OpenRouter realtime session limit reached (429). Wait a minute and reconnect.")
-            last = f"{type(e).__name__}{f' {status}' if status else ''}"
+            _block.update(code="", until=0.0)
+            return up
+        except Exception as e:  # the alpha endpoint occasionally 503s or times out: retry those, never a refusal
+            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            if status_code in (401, 402, 403):
+                hint = {401: "The key was rejected.", 402: "The account balance is too low for realtime.",
+                        403: "This key has no access to the Realtime (alpha) API."}[status_code]
+                raise _pause("voice_denied", DENIED_PAUSE_S, f"HTTP {status_code}: {hint} Check the OpenRouter account; text chat is unaffected.")
+            if status_code == 429:
+                raise _pause("voice_busy", BUSY_PAUSE_S, "HTTP 429: realtime session limit reached.")
+            last = f"{type(e).__name__}{f' {status_code}' if status_code else ''}"
             await asyncio.sleep(1.5)
-    raise RuntimeError(f"Could not reach OpenRouter's realtime service ({last}). Try again, or continue by typing.")
+    log.warning("realtime voice unreachable after 3 attempts (%s)", last)
+    raise VoiceUnavailable("voice_network")
+
+
+# ---------- voice previews: a real clip from the realtime voice, generated once per voice and language, then cached ----------
+PREVIEW_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".cache", "voice-previews")
+PREVIEW_FAIL_PAUSE_S = 120  # a sample that just failed is not requested again from the provider straight away
+_preview_locks: dict = {}
+_preview_failed: dict = {}
+
+
+def cached_previews() -> list:
+    """'voice-lang' keys of the samples already on disk (these play even while the voice service is unavailable)."""
+    try:
+        return sorted(f[:-4] for f in os.listdir(PREVIEW_DIR) if f.endswith(".wav"))
+    except OSError:
+        return []
+
+
+def _wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+async def preview(voice_id: str, lang: str) -> bytes:
+    """WAV of Ivy's preview line in this voice and language. Raises if the provider produced no audio."""
+    if voice_id not in prefs.VOICE_IDS or lang not in prefs.LANGUAGES:
+        raise ValueError("unknown voice or language")
+    path = os.path.join(PREVIEW_DIR, f"{voice_id}-{lang}.wav")
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            return f.read()
+    lock = _preview_locks.setdefault(path, asyncio.Lock())
+    async with lock:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                return f.read()
+        if time.time() - _preview_failed.get(path, 0) < PREVIEW_FAIL_PAUSE_S:
+            raise RuntimeError("This voice sample failed a moment ago; not retrying yet.")
+        name, line = prefs.LANGUAGES[lang]["name"], prefs.PREVIEW[lang]
+        try:
+            return await _make_preview(path, voice_id, name, line)
+        except VoiceUnavailable as e:
+            if e.code == "voice_network":  # refusals pause every voice already; a network failure pauses this sample
+                _preview_failed[path] = time.time()
+            raise
+        except Exception:
+            _preview_failed[path] = time.time()
+            raise
+
+
+async def _make_preview(path: str, voice_id: str, name: str, line: str) -> bytes:
+    up = await _connect()
+    audio = bytearray()
+    try:
+        await up.send(json.dumps({"type": "session.update", "session": {
+            "type": "realtime", "output_modalities": ["audio"],
+            "instructions": f"You are Ivy, a warm, friendly college counsellor. Speak naturally in {name}, at a relaxed pace.",
+            "audio": {"output": {"format": {"type": "audio/pcm", "rate": SR}, "voice": voice_id}}}}))
+        started, t0 = False, time.time()
+        async for raw in up:
+            e = json.loads(raw)
+            t = e.get("type")
+            if t == "session.updated" and not started:
+                started = True
+                await up.send(json.dumps({"type": "response.create", "response": {"instructions": f"Say exactly this, in {name}: {line}"}}))
+            elif t == "response.output_audio.delta":
+                audio += base64.b64decode(e.get("delta", ""))
+            elif t in ("response.done", "error") or time.time() - t0 > 30:
+                break
+    finally:
+        await up.close()
+    if len(audio) < SR:  # under half a second: nothing usable
+        raise RuntimeError("The voice service returned no audio for this preview.")
+    data = _wav(bytes(audio))
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    return data
 
 
 def _origin_ok(ws: WebSocket) -> bool:
@@ -163,8 +289,8 @@ async def handle(ws: WebSocket) -> None:
         except Exception:
             pass
 
-    async def fail(msg: str):
-        await tell(type="error", message=msg)
+    async def fail(msg: str, code: str = "", retry_after: int = 0):
+        await tell(type="error", message=msg, **({"code": code, "retry_after": retry_after} if code else {}))
         try:
             await ws.close()
         except Exception:
@@ -172,7 +298,8 @@ async def handle(ws: WebSocket) -> None:
 
     sid = ws.query_params.get("session_id", "")
     if not config.VOICE_AVAILABLE:
-        return await fail("Live voice is not enabled: add OPENROUTER_API_KEY to backend/.env and restart the backend. You can keep typing.")
+        log.warning("voice requested but OPENROUTER_API_KEY is not set in backend/.env")
+        return await fail(FRIENDLY["voice_off"], "voice_off")
     ip = ws.client.host if ws.client else "x"
     try:
         m._check("voice:" + ip, config.VOICE_STARTS_PER_HOUR, 3600, "Voice session limit reached for this hour. You can keep going by typing.")
@@ -181,20 +308,28 @@ async def handle(ws: WebSocket) -> None:
     s, hist = await asyncio.to_thread(_load, sid)
     if not s:
         return await fail("Session not found.")
+    lang = prefs.lang_of(s)
+    if prefs.LANGUAGES[lang]["voice"] == "text":
+        return await fail(prefs.LANGUAGES[lang]["note"])
     if m._voice_starts[sid] >= config.VOICE_STARTS_PER_SESSION:
         return await fail("Voice reconnect limit reached for this session. You can keep going by typing.")
-    m._voice_starts[sid] += 1
 
     try:
         up = await _connect()
-    except Exception as e:
-        return await fail(str(e))
+    except VoiceUnavailable as e:
+        return await fail(str(e), e.code, e.retry_after)
+    except Exception:
+        log.exception("realtime voice failed to start")
+        return await fail(FRIENDLY["voice_network"], "voice_network")
+    m._voice_starts[sid] += 1  # only calls that really opened count towards the reconnect limit
 
     tag = sid[:6]
     st = {"ready": False, "seg": None, "coach": "", "coach_saved": False, "frames": 0, "bytes": 0, "peak": 0,
           "win_frames": 0, "audio_out": 0, "resp_audio": 0, "seen": {},
-          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False}
-    log.info("%s relay: client connected, upstream open (model=%s, stt=%s)", tag, config.OPENROUTER_REALTIME_MODEL, config.OPENROUTER_STT_MODEL)
+          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False,
+          "stt": prefs.stt_hint(s), "voice": prefs.voice_of(s)}
+    log.info("%s relay: client connected, upstream open (model=%s, stt=%s, voice=%s, language=%s)", tag, config.OPENROUTER_REALTIME_MODEL,
+             config.OPENROUTER_STT_MODEL, st["voice"], prefs.lang_of(s))
     prebuf: deque = deque(maxlen=750)  # last ~30 s of mic audio (40 ms chunks); the last 400 ms lead-in each turn
     transcribing: set = set()
     placeholders: set = set()
@@ -267,7 +402,7 @@ async def handle(ws: WebSocket) -> None:
                 # eagerness "low": waits longer before deciding the student has finished, so thinking pauses mid-answer are tolerated.
                 # No idle/silence timeout is set anywhere: a student may take as long as they need before speaking.
                 "input": {"format": {"type": "audio/pcm", "rate": SR}, "turn_detection": {"type": "semantic_vad", "eagerness": config.VOICE_EAGERNESS}},
-                "output": {"format": {"type": "audio/pcm", "rate": SR}, "voice": config.VOICE},
+                "output": {"format": {"type": "audio/pcm", "rate": SR}, "voice": st["voice"]},
             },
         },
     })
@@ -277,7 +412,7 @@ async def handle(ws: WebSocket) -> None:
         t0 = time.time()
         log.info("%s stt: request sent (%.1fs of audio, model=%s)", tag, len(pcm) / (2 * SR), config.OPENROUTER_STT_MODEL)
         try:
-            text = await asyncio.to_thread(_stt, pcm)
+            text = await asyncio.to_thread(_stt, pcm, st["stt"])
             log.info("%s stt: ok in %.1fs, %d chars", tag, time.time() - t0, len(text))
         except Exception as e:
             log.warning("%s stt: FAILED after %.1fs: %s", tag, time.time() - t0, e)
@@ -308,6 +443,7 @@ async def handle(ws: WebSocket) -> None:
             await tell(type="clear")
 
     async def client_to_up():
+        nonlocal guidance  # a mid-call language change replaces the live guidance
         while True:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
@@ -332,6 +468,17 @@ async def handle(ws: WebSocket) -> None:
                     continue
                 if j.get("type") == "end":
                     return
+                if j.get("type") == "prefs" and st["ready"]:
+                    # The student changed language mid-call: new instructions (and recognition hint) from the next turn,
+                    # without hanging up. A voice change needs a new session (the provider fixes the voice per session).
+                    s2, hist2 = await asyncio.to_thread(_load, sid)
+                    if s2:
+                        st["stt"] = prefs.stt_hint(s2)
+                        guidance = ai.coach_instructions(s2, hist2, mid_call=True)
+                        await up_send({"type": "session.update", "session": {"type": "realtime", "instructions": guidance}})
+                        log.info("%s preferences applied mid-call: language=%s", tag, prefs.lang_of(s2))
+                        await tell(type="prefs_applied", language=prefs.lang_of(s2))
+                    continue
                 if j.get("type") == "commit" and st["ready"]:
                     # "I'm done speaking": end the turn manually in case voice detection did not.
                     if st["seg"] is None:  # no turn was opened: rebuild it from recent audio so STT still gets the words
@@ -439,7 +586,7 @@ async def handle(ws: WebSocket) -> None:
                 if err.get("code") == "response_cancel_not_active":
                     continue  # the reply had already finished when we tried to interrupt it
                 log.error("%s upstream ERROR: code=%s message=%s", tag, err.get("code"), str(err.get("message"))[:200])
-                await tell(type="error", message=str(err.get("message", "Voice error"))[:300])
+                await tell(type="notice", message="Ivy had trouble with that last bit of audio. Please say it again, or type it.")
 
     async def stats():
         """Every 5 s: is the microphone actually reaching the server? Warns the student if it is not."""
@@ -471,7 +618,8 @@ async def handle(ws: WebSocket) -> None:
                 reason = exc.rcvd.reason if exc.rcvd else ""
                 log.warning("%s upstream closed: code=%s reason=%s", tag, code, reason)
                 if code not in (1000, None) or reason:
-                    await tell(type="error", message=f"Voice connection closed by the provider ({code} {reason})."[:200])
+                    await tell(type="error", code="voice_network", message="The voice connection was interrupted. Everything said so far "
+                               "is saved: press Reconnect, or keep going by typing.")
             elif exc and not isinstance(exc, asyncio.CancelledError):
                 log.warning("voice relay error: %s", type(exc).__name__)
                 await tell(type="error", message="The voice connection was interrupted. Press Reconnect, or keep typing.")

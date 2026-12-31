@@ -35,6 +35,15 @@ _CORE = (
 _TAIL = r"(?:[ ,]+(?:now|here|there|please|thanks|thank you|for now|for today|ivy|i think))*"
 _FINISH = re.compile(rf"{_LEAD}{_CORE}{_TAIL}", re.I)
 _THANKS = re.compile(r"(?:ok(?:ay)?[ ,]*)?(?:thanks|thank you)(?: so much| ivy| very much)*", re.I)
+# Hindi / Hinglish closers (Latin or Devanagari). Like the English ones, only a whole final sentence counts, so
+# "phir sab theek ho gaya" inside a story does not end the interview.
+_FINISH_IN = re.compile(
+    r"(?:(?:ok(?:ay)?|achha|accha|theek hai|thik hai|chalo|bas|ji|ivy|thank you|thanks|dhanyavaad)[ ,]+)*"
+    r"(?:bas itna(?: hi)?|itna hi|ho gaya|ho gya|khatam karte hain|khatam karo|khatam kar(?:te|o)? (?:hain|do)?|finish karte hain|"
+    r"finish karo|end karte hain|bas karo|ab bas|bas)"
+    r"(?:[ ,]+(?:hai|hain|hi|ji|ivy|ab|abhi|yahin|yahi|thank you|thanks))*"
+    r"|(?:(?:ठीक है|अच्छा|चलो|बस|जी)[ ,]+)*(?:बस इतना(?: ही)?|इतना ही|हो गया|खत्म करते हैं|ख़त्म करते हैं|खत्म करो|बस करो|अब बस|बस)"
+    r"(?:[ ,]+(?:है|हैं|ही|जी|अब|यहीं))*", re.I)
 _IDK = re.compile(
     r"\b(i (really )?(don'?t|do not) know|not sure|no idea|i can'?t (think|say|explain)|hard to say|i'?m (stuck|blank)|"
     r"nothing comes to mind|don'?t remember)\b",
@@ -44,16 +53,16 @@ _IDK = re.compile(
 
 def wants_to_finish(text: str) -> bool:
     t = (text or "").replace("\u2019", "'").strip()
-    sentences = [x.strip(" \t\n,;:-") for x in re.split(r"[.!?\n\u2026]+", t)]
+    sentences = [x.strip(" \t\n,;:-") for x in re.split(r"[.!?\n\u2026\u0964]+", t)]  # \u0964: Devanagari full stop
     sentences = [x for x in sentences if x and not _THANKS.fullmatch(x)]
     if not sentences:
         return False
-    last = sentences[-1]
-    if _FINISH.fullmatch(last):
+    last = sentences[-1].rstrip("।")
+    if _FINISH.fullmatch(last) or _FINISH_IN.fullmatch(last):
         return True
     # "I've told you the main story, let's finish": a comma clause only counts in a short message.
     clauses = [c.strip() for c in re.split(r"[,;]", last) if c.strip() and not _THANKS.fullmatch(c.strip())]
-    return len(t.split()) <= 12 and len(clauses) > 1 and bool(_FINISH.fullmatch(clauses[-1]))
+    return len(t.split()) <= 12 and len(clauses) > 1 and bool(_FINISH.fullmatch(clauses[-1]) or _FINISH_IN.fullmatch(clauses[-1]))
 
 
 def is_unsure(text: str) -> bool:
@@ -112,7 +121,21 @@ CLOSING = {
 }
 
 
-def closing_message(reason: str) -> str:
+# The typed closing line in the student's chosen language (English keeps the reason-specific wording above).
+CLOSING_LANG = {
+    "hi": "धन्यवाद! आपने बहुत अच्छी बातें बताईं, अब मेरे पास काफ़ी जानकारी है। अब मैं इसका analysis करूँगी, और essay strategy report से पहले आप सब कुछ देखकर ठीक कर सकेंगे।",
+    "hinglish": "Thank you! Aapne bahut achhi baatein share ki, ab mere paas kaafi information hai. Ab main iska analysis karungi, aur essay strategy report se pehle aap sab review karke correct kar sakte hain.",
+    "mr": "धन्यवाद! तुम्ही खूप छान गोष्टी सांगितल्या, आता माझ्याकडे पुरेशी माहिती आहे. आता मी त्याचे analysis करेन, आणि essay strategy report आधी तुम्ही सगळं पाहून दुरुस्त करू शकाल.",
+    "te": "ధన్యవాదాలు! మీరు చాలా మంచి విషయాలు చెప్పారు, ఇప్పుడు నా దగ్గర సరిపడా సమాచారం ఉంది. ఇప్పుడు నేను దీన్ని analysis చేస్తాను, essay strategy report ముందు మీరు అన్నీ చూసి సరిచేయవచ్చు.",
+    "ta": "நன்றி! நீங்கள் நிறைய நல்ல விஷயங்களைப் பகிர்ந்தீர்கள், இப்போது என்னிடம் போதுமான தகவல் உள்ளது. இப்போது நான் இதை analysis செய்கிறேன்; essay strategy report-க்கு முன் நீங்கள் எல்லாவற்றையும் பார்த்துத் திருத்தலாம்.",
+    "gu": "આભાર! તમે ઘણી સરસ વાતો કહી, હવે મારી પાસે પૂરતી માહિતી છે. હવે હું તેનું analysis કરીશ, અને essay strategy report પહેલાં તમે બધું જોઈને સુધારી શકશો.",
+    "bn": "ধন্যবাদ! আপনি অনেক সুন্দর কথা বললেন, এখন আমার কাছে যথেষ্ট তথ্য আছে। এবার আমি এর analysis করব, আর essay strategy report-এর আগে আপনি সবকিছু দেখে ঠিক করে নিতে পারবেন।",
+}
+
+
+def closing_message(reason: str, lang: str = "en") -> str:
+    if lang in CLOSING_LANG:
+        return CLOSING_LANG[lang]
     return (CLOSING.get(reason, CLOSING["enough_information"])
             + " I'll now analyse what you told me. You'll be able to review it and correct anything before your essay strategy report.")
 
@@ -142,7 +165,20 @@ def progress_guidance(s) -> str:
     if ms and is_unsure(ms[-1].content):
         lines.append("The student's last answer was short or unsure. Do not repeat the question. Say it is fine, and make it easier: "
                      "ask about one concrete moment or detail, and tell them options are shown on their screen to help them think.")
-    return "\n".join(lines)
+    lines.append(asked_guidance(s))
+    return "\n".join(x for x in lines if x)
+
+
+def asked_guidance(s) -> str:
+    """The questions Ivy has already asked, so she builds on answers instead of asking the same thing twice."""
+    asked = [q for q in (ai.last_question(m.content) for m in s.messages if m.role == "assistant") if q][-10:]
+    if not asked:
+        return ""
+    return ("QUESTIONS YOU HAVE ALREADY ASKED (oldest first):\n" + "\n".join(f"- {q[:180]}" for q in asked) +
+            "\nDo not ask any of these again, in the same or different words. If the student answered one, use that answer and go "
+            "deeper or move on. If they did not answer one, do not ask it again straight away: follow what they did say. You may "
+            "come back to it once, later, from a new angle that connects to something specific they have told you since. Re-ask "
+            "only when an answer was genuinely unclear, and then say exactly what you need clarified.")
 
 
 def focus_instructions(focus: str) -> str:
@@ -208,6 +244,7 @@ def make_suggestions(s, mock: bool) -> Dict:
     if not ms:
         return {"lead": "", "options": [], "detail_tip": "", "unsure": False}
     last = ms[-1].content
-    res = mock_suggestions(last) if mock else clean_suggestions(ai.chat_json(SUGGEST_PROMPT, suggest_context(s)))
+    from . import prefs
+    res = mock_suggestions(last) if mock else clean_suggestions(ai.chat_json(SUGGEST_PROMPT + prefs.output_language(prefs.lang_of(s)), suggest_context(s)))
     res["unsure"] = is_unsure(last)
     return res

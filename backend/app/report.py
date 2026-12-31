@@ -6,7 +6,7 @@ Everything shown as the student's own is checked against their actual words (ai.
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import ai, config
 
@@ -154,7 +154,9 @@ REPORT_PROMPT = (
     "\"direction\": {\"opening\": string (which real moment to open on and why; advice, not an essay sentence), "
     "\"narrative\": string (how the story should move from that moment to the change), "
     "\"key_message\": string (the one idea a reader should leave with), "
-    "\"college_connection\": string (how to link to the college using only what the student said; say what to research if they said little), "
+    "\"college_connection\": string (how to link to the college using only what the student said; say what to research if they said little; "
+    "if they named a field or career they want to pursue, connect the story to it here and in 'closing': why it matters to them and "
+    "which experience sparked it, using only their words), "
     "\"closing\": string (what reflection to end on)}, "
     "\"missing\": [string] (specific information still missing or weak, most important first), "
     "\"improvements\": [string] (concrete suggestions: kinds of detail to add, what to reflect on), "
@@ -349,6 +351,74 @@ def build_report(raw: dict, s, sources: List[str], titles: List[str], words: Lis
         "structure": structure,
         "recommendations": [str(x)[:400] for x in as_list(raw.get("recommendations"))][:6],
     }), s, seen, strategy_id)
+
+
+# ---------------------------------------------------------------- career interest & suitability
+CAREER_NOTE = ("Interest alignment estimated by Ivy from what you said in the interview. It is not a validated aptitude test "
+               "or a prediction of success.")
+CAREER_PROMPT = (
+    "You are an honest career counsellor reviewing a short interview with a high-school student. Use ONLY what the STUDENT said "
+    "(coach lines are never facts). Never invent interests, experiences, grades or achievements. The student reads this: address "
+    "them as 'you'.\n"
+    "Estimate how well a few career paths align with the interests, activities and motivations the student ACTUALLY described. "
+    "This is interest alignment from one conversation, not aptitude: never claim they are suited or unsuited. Spread the scores "
+    "honestly (do not give every path a high score); weaker evidence means a lower score and 'inferred' basis. If they named no "
+    "field at all, return interest_stated false, empty paths, and say in to_explore what to ask.\n"
+    "Every 'quote'/'evidence' must be copied WORD FOR WORD from one STUDENT message (a short continuous stretch), or be empty.\n"
+    "Return JSON {\"interest_stated\": boolean, \"primary\": {\"name\": string (the field they named, in English), \"quote\": string}, "
+    "\"paths\": [{\"name\": string (in English), \"score\": integer 0-100, \"reason\": string (one sentence naming the evidence), "
+    "\"evidence\": string, \"basis\": \"said\"|\"inferred\"}] (3 to 5 paths: their primary interest first, then the most relevant "
+    "related or alternative paths, for example Data Science, Machine Learning, Artificial Intelligence, Data Analytics, Business "
+    "Intelligence for a Data Science interest), "
+    "\"strengths\": [{\"point\": string, \"quote\": string}] (strengths and interests they showed that support the match), "
+    "\"develop\": [string] (skills or knowledge to build, specific to the paths), \"recommended\": string (a hedged recommended "
+    "direction, 1-2 sentences), \"alternatives\": [string] (other paths worth exploring, each with a short reason), "
+    "\"next_steps\": [string] (practical steps for a high-school student: courses, clubs, reading, people to talk to), "
+    "\"projects\": [string] (2-3 beginner projects tied to their own interests), \"to_explore\": [string] (open questions that "
+    "would sharpen the picture), \"confidence\": \"preliminary\"|\"developing\"|\"well_supported\"}."
+)
+
+
+def build_career(raw: dict, sources: List[str]) -> Optional[Dict]:
+    """Normalise the model's career analysis: real quotes only, scores clamped and sorted, honest confidence."""
+    if not isinstance(raw, dict):
+        return None
+    paths, grounded_n = [], 0
+    for p in as_list(raw.get("paths"))[:6]:
+        if not isinstance(p, dict) or not str(p.get("name") or "").strip():
+            continue
+        try:
+            score = max(0, min(100, int(round(float(p.get("score"))))))
+        except (TypeError, ValueError):
+            continue
+        ev = str(p.get("evidence") or "").strip()
+        said = bool(ev) and ai.grounded(ev, sources)
+        grounded_n += said
+        paths.append({"name": _clip(p["name"], 80), "score": score, "reason": _clip(p.get("reason"), 400),
+                      "evidence": ev[:300] if said else "", "basis": "said" if said and p.get("basis") == "said" else "inferred"})
+    paths.sort(key=lambda x: -x["score"])
+    point, quote = _pq(raw.get("primary") if isinstance(raw.get("primary"), dict) else {})
+    name = _clip((raw.get("primary") or {}).get("name") if isinstance(raw.get("primary"), dict) else "", 80) or point
+    primary = {"name": name, "said": bool(quote) and ai.grounded(quote, sources), "quote": quote[:300] if quote and ai.grounded(quote, sources) else ""}
+    stated = bool(raw.get("interest_stated")) and bool(name)
+    lines = lambda k, n=6, m=300: [str(x).strip()[:m] for x in as_list(raw.get(k)) if str(x).strip()][:n]
+    strengths = [x for x in (_with_quote(*_pq(it), sources) for it in as_list(raw.get("strengths"))[:6]) if x]
+    confidence = raw.get("confidence") if raw.get("confidence") in ("preliminary", "developing", "well_supported") else "preliminary"
+    if grounded_n + primary["said"] < 2:
+        confidence = "preliminary"  # too little of the student's own evidence for anything stronger
+    if not stated and not paths:
+        return {"status": "insufficient", "primary": None, "paths": [], "strengths": [], "develop": [], "recommended": "",
+                "alternatives": [], "next_steps": [], "projects": [], "to_explore": lines("to_explore", 4) or
+                ["What subjects or activities do you enjoy most, and what do you imagine doing after school?"], "note": CAREER_NOTE}
+    return {"status": confidence, "primary": primary if name else None, "paths": paths[:5], "strengths": strengths,
+            "develop": lines("develop"), "recommended": _clip(raw.get("recommended"), 600), "alternatives": lines("alternatives", 5),
+            "next_steps": lines("next_steps"), "projects": lines("projects", 4), "to_explore": lines("to_explore", 4), "note": CAREER_NOTE}
+
+
+def mock_career(s) -> Dict:
+    return {"status": "insufficient", "primary": None, "paths": [], "strengths": [], "develop": [], "recommended": "",
+            "alternatives": [], "next_steps": [], "projects": [], "to_explore": ["[MOCK] Mock mode does not analyse career interests."],
+            "note": CAREER_NOTE}
 
 
 def mock_report(s, titles, words, seen, strategy_id) -> Dict:

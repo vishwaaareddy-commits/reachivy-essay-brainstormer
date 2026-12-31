@@ -1,5 +1,5 @@
 "use client";
-import { Loader2, Mic, MicOff, PhoneOff } from "lucide-react";
+import { Loader2, Mic, MicOff, PhoneOff, RefreshCw } from "lucide-react";
 import type { useRealtime } from "@/lib/useRealtime";
 import { Err, IvyAvatar } from "./Shell";
 
@@ -7,15 +7,19 @@ type Voice = ReturnType<typeof useRealtime>;
 const BARS = [0.45, 0.7, 1, 0.8, 0.55, 0.9, 0.65, 0.4, 0.75, 0.5, 0.85, 0.6, 0.45, 0.7];
 
 /** The voice side of the interview: Ivy, a simple level/speech visual, connection and turn state, and call controls. */
-export function VoicePanel({ v, available, mock, busy }: { v: Voice; available: boolean; mock: boolean; busy: boolean }) {
+export function VoicePanel({ v, available, mock, busy, unavailableNote = "", blocked = false, onRecheck, rechecking = false }: {
+  v: Voice; available: boolean; mock: boolean; busy: boolean; unavailableNote?: string;
+  /** Voice is set up but the voice service refused or is busy right now: offer to check again later. */
+  blocked?: boolean; onRecheck?: () => void; rechecking?: boolean;
+}) {
   const live = v.status === "live", connecting = v.status === "connecting";
   const mode = !available ? "unavailable" : connecting ? "connecting" : !live ? "off" : v.muted ? "muted" : v.activity;
   const title = {
-    unavailable: "Voice unavailable", connecting: "Connecting…", off: v.status === "ended" ? "Voice disconnected" : v.status === "error" ? "Voice error" : "Talk with Ivy",
+    unavailable: blocked ? "Voice temporarily unavailable" : "Voice unavailable", connecting: "Connecting…", off: v.status === "ended" ? "Voice disconnected" : v.status === "error" ? "Voice error" : "Talk with Ivy",
     muted: "Microphone muted", idle: "Your turn", listening: "Listening…", thinking: "Ivy is thinking…", speaking: "Ivy is speaking",
   }[mode];
   const hint = {
-    unavailable: mock ? "Mock mode has no voice. Type your answers in the chat." : "No voice service is configured. Type your answers in the chat.",
+    unavailable: unavailableNote || (mock ? "Mock mode has no voice. Type your answers in the chat." : "No voice service is configured. Type your answers in the chat."),
     connecting: "Allow microphone access if your browser asks.",
     off: busy ? "One moment, Ivy is replying." : "Speak with Ivy as you would with a counsellor. Your chat history comes with you.",
     muted: "Tap the microphone to unmute.",
@@ -24,7 +28,7 @@ export function VoicePanel({ v, available, mock, busy }: { v: Voice; available: 
     thinking: "Working out what to ask next.",
     speaking: "Start talking to interrupt.",
   }[mode];
-  const connection = live ? "Live" : connecting ? "Connecting" : v.status === "error" ? "Problem" : "Offline";
+  const connection = live ? "Live" : connecting ? "Connecting" : blocked ? "Unavailable" : v.status === "error" ? "Problem" : "Offline";
   // The bars follow the microphone while the student talks, and move gently on their own while Ivy speaks.
   const animated = mode === "speaking" || mode === "thinking";
   const active = live && !v.muted;
@@ -86,7 +90,14 @@ export function VoicePanel({ v, available, mock, busy }: { v: Voice; available: 
           )}
         </div>
       )}
-      {(v.error || v.notice) && (
+      {blocked && onRecheck && (
+        <div className="flex flex-wrap items-center justify-center gap-2 border-t border-line bg-mist/40 px-5 py-3">
+          <button className="btn-ghost btn-sm" onClick={onRecheck} disabled={rechecking}>
+            <RefreshCw size={13} className={rechecking ? "animate-spin" : ""} /> {rechecking ? "Checking…" : "Check voice again"}
+          </button>
+        </div>
+      )}
+      {!blocked && (v.error || v.notice) && (
         <div className="px-4 pb-4">
           <Err msg={v.error} />
           {v.notice && <p className="mt-3 rounded-lg bg-gold-soft px-3 py-2 text-xs text-ink">{v.notice}</p>}
