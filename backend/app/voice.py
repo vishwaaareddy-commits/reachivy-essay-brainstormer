@@ -99,6 +99,31 @@ def _delete(mid: int) -> None:
             db.commit()
 
 
+ECHO_RUN = 6         # consecutive words of Ivy's own text an echo must contain
+ECHO_COVER = 0.7     # ... covering at least this share of the transcript
+ECHO_AFTER_S = 1.0   # an echo can only start while Ivy's audio plays, or this soon after it ends
+
+
+def _is_echo(text: str, coach_lines: list) -> bool:
+    """True when a 'student' transcript is Ivy's own words played back: a long verbatim run of what she just said that makes
+    up most of the transcript. Shared words alone never count ("I did get his homestay listed online" is an answer)."""
+    words = ai.norm(text).split()
+    if len(words) < ECHO_RUN or not coach_lines:
+        return False
+    best = 0
+    for line in coach_lines:
+        ivy = ai.norm(line).split()
+        prev = [0] * (len(ivy) + 1)  # longest common run of consecutive words (dynamic programming)
+        for w in words:
+            cur = [0] * (len(ivy) + 1)
+            for j, v in enumerate(ivy, 1):
+                if w == v:
+                    cur[j] = prev[j - 1] + 1
+                    best = max(best, cur[j])
+            prev = cur
+    return best >= ECHO_RUN and best / len(words) >= ECHO_COVER
+
+
 def _loud(pcm: bytes) -> bool:
     """Ignore clips shorter than 0.3 s or essentially silent."""
     if len(pcm) // 2 < SR * 0.3:
@@ -477,7 +502,7 @@ async def handle(ws: WebSocket) -> None:
     tag = sid[:6]
     st = {"ready": False, "seg": None, "coach": "", "coach_saved": False, "frames": 0, "bytes": 0, "peak": 0,
           "win_frames": 0, "audio_out": 0, "resp_audio": 0, "seen": {},
-          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False, "held": None, "grace": None, "manual": False,
+          "speaking": False, "closing": None, "close_sent": False, "complete_sent": False, "held": None, "grace": None, "manual": False, "retried": False, "said": deque(maxlen=3), "play_until": 0.0, "turn_echo": False,
           "stt": prefs.stt_hint(s), "voice": prefs.voice_of(s)}
     log.info("%s relay: client connected, upstream open (model=%s, stt=%s, voice=%s, language=%s)", tag, config.OPENROUTER_REALTIME_MODEL,
              config.OPENROUTER_STT_MODEL, st["voice"], prefs.lang_of(s))
@@ -562,7 +587,7 @@ async def handle(ws: WebSocket) -> None:
         },
     })
 
-    async def transcribe(mid: int, pcm: bytes):
+    async def transcribe(mid: int, pcm: bytes, echo_possible: bool = False):
         text = ""
         t0 = time.time()
         log.info("%s stt: request sent (%.1fs of audio, model=%s)", tag, len(pcm) / (2 * SR), config.OPENROUTER_STT_MODEL)
@@ -571,6 +596,16 @@ async def handle(ws: WebSocket) -> None:
             log.info("%s stt: ok in %.1fs, %d chars", tag, time.time() - t0, len(text))
         except Exception as e:
             log.warning("%s stt: FAILED after %.1fs: %s", tag, time.time() - t0, e)
+        if text and echo_possible and _is_echo(text, list(st["said"])):
+            # Ivy's own voice came back through the speakers into the microphone: not the student's answer.
+            log.warning("%s stt: transcript matches Ivy's own recent words; dropped as echo (%d chars)", tag, len(text))
+            await asyncio.to_thread(_delete, mid)
+            await tell(type="student_drop", id=mid)
+            await tell(type="notice", message="Ivy may be hearing her own voice through your speakers. Headphones help.")
+            placeholders.discard(mid)
+            return
+        if not text:
+            await tell(type="notice", message="Ivy heard you but couldn't write that answer down. She still heard it; type it too if it matters.")
         if text:
             await asyncio.to_thread(_update, mid, text)
             await tell(type="student_final", id=mid, text=text)
@@ -587,6 +622,7 @@ async def handle(ws: WebSocket) -> None:
         if not text or st["coach_saved"]:
             return
         st["coach_saved"] = True
+        st["said"].append(text)
         mid = await asyncio.to_thread(_save, sid, "assistant", text)
         if mid:
             await tell(type="coach", id=mid, text=text)
@@ -606,17 +642,19 @@ async def handle(ws: WebSocket) -> None:
             return  # the student carried on: speech_started merged this part into the continuing turn
         st["grace"] = None
         seg, st["held"] = st["held"], None
+        # (st["turn_echo"] is read below for this turn, then reset by the next turn's speech_started)
         if seg is not None and _loud(bytes(seg)):
             mid = await asyncio.to_thread(_save, sid, "student", PLACEHOLDER)  # reserves the turn's place in order
             if mid:
                 placeholders.add(mid)
                 await tell(type="student_pending", id=mid)
-                task = asyncio.create_task(transcribe(mid, bytes(seg)))
+                task = asyncio.create_task(transcribe(mid, bytes(seg), st["turn_echo"]))
                 transcribing.add(task)
                 task.add_done_callback(transcribing.discard)
         elif seg is not None:
             log.info("%s turn ignored: %.1fs audio, rms=%.0f (too short or too quiet)", tag, len(seg) / (2 * SR), _rms(bytes(seg)))
         if create:
+            st["retried"] = False
             log.info("%s turn complete: reply requested", tag)
             await up_send({"type": "response.create"})
 
@@ -724,18 +762,24 @@ async def handle(ws: WebSocket) -> None:
             elif t == "response.output_audio.delta":
                 pcm_out = base64.b64decode(e.get("delta", ""))
                 st["resp_audio"] += len(pcm_out)
+                # The browser plays chunks back to back: estimate when Ivy's audio stops (echo is only possible until then).
+                st["play_until"] = max(st["play_until"], time.time()) + len(pcm_out) / (2 * SR)
                 await ws.send_bytes(pcm_out)
             elif t == "input_audio_buffer.speech_started":
                 log.info("%s vad: speech_started (mic frames received so far: %d)", tag, st["frames"])
+                during = time.time() < st["play_until"] + ECHO_AFTER_S
+                st["play_until"] = min(st["play_until"], time.time())  # the browser drops Ivy's queued audio ("clear" below)
                 if cancel_grace() and st["held"] is not None:
                     # The student carried on within the grace: one answer, not two turns.
                     st["seg"], st["held"] = st["held"], None
                     st["seg"].extend(b"".join(prebuf))
                     prebuf.clear()
+                    st["turn_echo"] = st["turn_echo"] or during
                     log.info("%s vad: student continued within %.1fs: merged into the same turn", tag, TURN_GRACE_S)
                 elif st["seg"] is None:
                     st["seg"] = bytearray(b"".join(list(prebuf)[-LEAD_IN_FRAMES:]))
                     prebuf.clear()
+                    st["turn_echo"] = during
                 await tell(type="activity", value="listening")
                 await tell(type="clear")  # barge-in: browser drops queued coach audio
             elif t == "input_audio_buffer.speech_stopped":
@@ -764,7 +808,18 @@ async def handle(ws: WebSocket) -> None:
                          (e.get("response") or {}).get("status"), st["resp_audio"] / (2 * SR), len(st["coach"]))
                 await save_coach(st["coach"])  # interrupted replies: keep the part that was spoken
                 st["speaking"] = False
-                await tell(type="response_done")
+                status_ = (e.get("response") or {}).get("status")
+                if status_ in ("failed", "incomplete") and not st["resp_audio"] and not st["closing"]:
+                    detail = redact(json.dumps((e.get("response") or {}).get("status_details") or {}))[:300]
+                    log.warning("%s reply %s with no audio: %s", tag, status_, detail)
+                    if not st["retried"]:  # one automatic retry, so a provider hiccup does not leave the student waiting
+                        st["retried"] = True
+                        await up_send({"type": "response.create"})
+                        continue
+                    await tell(type="notice", message="Ivy couldn't answer just then. Please say that again, or type it.")
+                if status_ == "completed":
+                    st["retried"] = False  # each failure streak gets one automatic retry, whatever started the reply
+                await tell(type="response_done", audio=bool(st["resp_audio"]))
                 if st["closing"]:
                     if st["close_sent"] or st["closing"] == "student_request":
                         await send_complete()  # the goodbye (or the coach's answer to "let's finish") has been spoken

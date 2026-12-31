@@ -65,6 +65,8 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
     sources.current.forEach((s) => { try { s.onended = null; s.stop(); } catch {} });
     sources.current.clear();
     nextT.current = 0;
+    // Nothing is playing any more: never leave the panel saying "Ivy is speaking" (the student would think Ivy isn't listening).
+    setActivity((a) => (a === "speaking" ? "idle" : a));
   }, []);
 
   const teardownAudio = useCallback(() => {
@@ -200,14 +202,21 @@ export function useRealtime(sessionId: string, onMessage: (m: Msg) => void, onCo
             if (e.value === "listening") setActivity("listening");
             else if (e.value === "idle") setActivity((a) => (a === "listening" ? "thinking" : a));
             break;
-          case "response_done": setActivity((a) => (a === "thinking" ? "idle" : a)); break;
+          case "response_done":
+            // A reply that ended with nothing left to play (cancelled, failed, or already finished) hands the turn back.
+            setActivity((a) => (a === "thinking" || (a === "speaking" && sources.current.size === 0) ? "idle" : a));
+            break;
           case "clear": dbg("speech detected: dropping queued coach audio"); stopPlayback(); break;
           case "notice": setNotice(e.message || ""); break;
           case "mic_silent":
             dbg("server reports NO microphone audio arriving");
             setNotice("The server is not receiving any microphone audio. Check the browser's microphone permission and the selected input device, or continue by typing.");
             break;
-          case "student_pending": dbg("student turn detected, transcribing"); onMessage({ id: e.id, role: "student", content: "…" }); break;
+          case "student_pending":
+            dbg("student turn detected, transcribing");
+            setActivity((a) => (a === "speaking" ? a : "thinking"));
+            onMessage({ id: e.id, role: "student", content: "…" });
+            break;
           case "student_final": onMessage({ id: e.id, role: "student", content: e.text }); break;
           case "student_drop": onMessage({ id: e.id, role: "student", content: "" }); break;
           case "coach": dbg("coach line received"); onMessage({ id: e.id, role: "assistant", content: e.text }); break;

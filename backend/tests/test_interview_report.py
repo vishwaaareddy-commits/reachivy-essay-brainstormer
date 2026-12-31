@@ -2,6 +2,7 @@
 FAKE model and a throwaway SQLite database: no network, no API key. Run from backend/:  python -m unittest discover tests -v
 """
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -24,7 +25,7 @@ rl_config.pageCompression = 0  # keep PDF text streams readable so tests can loo
 
 from app import ai, interview, main, report as reportlib, report_pdf, voice  # noqa: E402
 from app.db import BSession, SessionLocal, init_db  # noqa: E402
-from conversations import MANALI, ROBOTICS  # noqa: E402
+from conversations import MANALI, MANALI_FULL, ROBOTICS  # noqa: E402
 
 init_db()
 # The key-budget check is a real HTTP call: keep the whole suite offline (individual tests replace this stub).
@@ -176,10 +177,14 @@ class Stopping(unittest.TestCase):
             self.assertFalse(interview.wants_to_finish(no), no)
 
     def test_stop_reasons(self):
-        s = load(new_session(MANALI))  # 5 student answers
+        half = load(new_session(MANALI))  # 5 answers: the getting-to-know-you half only
+        self.assertIsNone(interview.stop_reason(half, ready=True))  # a ready story does not skip the career half
+        s = load(new_session(MANALI_FULL))  # 10 answers: both halves, 5 each
         self.assertEqual(interview.stop_reason(s, ready=True), "enough_information")
         self.assertIsNone(interview.stop_reason(s, ready=False))  # still going: nothing says stop
-        self.assertEqual(interview.stop_reason(s, now=datetime.utcnow() + timedelta(minutes=10)), "time_limit")
+        self.assertEqual(interview.stop_reason(s, now=datetime.utcnow() + timedelta(minutes=14.5)), "time_limit")
+        eight = load(new_session({"college": "X", "turns": MANALI_FULL["turns"][:16]}))  # 5 + 3: career half not yet even
+        self.assertIsNone(interview.stop_reason(eight, ready=True))
         short = load(new_session({"college": "X", "turns": [["student", "I built a robot."]]}))
         self.assertIsNone(interview.stop_reason(short, ready=True))  # too early to call it enough
         say(short.id, "Let's finish")
@@ -214,10 +219,65 @@ class Stopping(unittest.TestCase):
     def test_coach_prompt_limits_follow_ups_and_keeps_college_for_later(self):
         text = ai.coach_instructions(load(new_session(ROBOTICS)))
         self.assertIn("At most TWO follow-up", text)
-        self.assertIn("Do NOT ask about the college", text)
+        self.assertIn("Do NOT ask why they chose this particular college", text)
         self.assertIn("let's finish", text)
-        self.assertIn("6-8 minutes", text)
+        self.assertIn("8-10 minutes", text)
         self.assertIn("INTERVIEW PROGRESS", text)
+
+    def test_interview_moves_from_getting_to_know_you_to_career(self):
+        opening = ai.coach_instructions(load(new_session({"college": "X", "turns": []})))
+        self.assertIn("Do NOT open with a deep question about experiences that shaped them", opening)
+        self.assertIn("what they are studying", opening)
+        early = load(new_session({"college": "X", "turns": [["assistant", "Tell me about yourself?"], ["student", "I'm in Class 12 and I like maths."]]}))
+        self.assertEqual(interview.stage(early), "discovery")
+        self.assertIn("STAGE 1 of 2: GETTING TO KNOW THE STUDENT", ai.coach_instructions(early))
+        five = load(new_session(MANALI))
+        self.assertIn("STAGE 2 of 2 STARTS NOW", ai.coach_instructions(five))  # a natural bridge at the halfway point
+        later = load(new_session(MANALI_FULL))
+        self.assertEqual(interview.stage(later), "career")
+        self.assertIn("STAGE 2 of 2: CAREER AND FUTURE", ai.coach_instructions(later))
+        self.assertIn("CAREER GUIDANCE", ai.coach_instructions(later))
+        self.assertEqual(client.get(f"/api/sessions/{later.id}").json()["interview"]["stage"], "career")
+
+    def test_courses_and_subjects_get_career_guidance(self):
+        for said, field in (("I am interested in BCA.", "bca"), ("I really like biology", "biology"), ("I love maths", "maths"),
+                            ("I enjoy drawing", "drawing"), ("Mujhe coding pasand hai", "coding"), ("I'm doing B.Com", "b.com")):
+            self.assertEqual(prefs.career_mention(said), field, said)
+        for story in ("We went on a business trip to Delhi", "A music festival was fun", "My art teacher was strict"):
+            self.assertIsNone(prefs.career_mention(story), story)
+        sid = new_session({"college": "X", "turns": [["assistant", "What are you studying?"], ["student", "I'm interested in BCA."]]})
+        with mock.patch.object(ai, "chat_text", return_value="BCA opens many doors. Which interests you?") as m:
+            client.post(f"/api/sessions/{sid}/chat")
+        system = m.call_args[0][0]
+        self.assertIn('THIS TURN: the student just mentioned "bca"', system)
+        self.assertIn("suggest 3 to 6 relevant directions", system)
+        self.assertIn("SUGGESTIONS, not conclusions", system)
+
+    def test_describing_current_studies_does_not_trigger_a_career_list_in_stage_1(self):
+        for said in ("I'm in Class 12, studying commerce, and I like accounts.", "I study maths and physics."):
+            sid = new_session({"college": "X", "turns": [["assistant", "What are you studying?"], ["student", said]]})
+            with mock.patch.object(ai, "chat_text", return_value="Nice. What do you enjoy most about it?") as m:
+                client.post(f"/api/sessions/{sid}/chat")
+            self.assertNotIn("THIS TURN: the student just mentioned", m.call_args[0][0], said)
+        sid = new_session({"college": "X", "turns": [["assistant", "What do you enjoy?"], ["student", "I want to study biology."]]})
+        with mock.patch.object(ai, "chat_text", return_value="Biology opens many doors. Which interests you?") as m:
+            client.post(f"/api/sessions/{sid}/chat")
+        self.assertIn('THIS TURN: the student just mentioned "biology"', m.call_args[0][0])  # a clear wish still gets guidance
+
+    def test_suggested_careers_are_never_recorded_as_said_without_the_students_words(self):
+        sources = ["I like spotting patterns in the order sheet."]
+        raw = {"interest_stated": True, "primary": {"name": "Data Analytics", "quote": "I like spotting patterns in the order sheet"},
+               "paths": [{"name": "Cybersecurity", "score": 80, "reason": "Ivy suggested it.", "basis": "said",
+                          "evidence": "Cybersecurity: protecting systems and data"},  # a coach line, not the student's words
+                         {"name": "Data Analytics", "score": 85, "reason": "You said so.", "basis": "said",
+                          "evidence": "I like spotting patterns in the order sheet"}], "confidence": "developing"}
+        c = reportlib.build_career(raw, sources)
+        cyber = next(p for p in c["paths"] if p["name"] == "Cybersecurity")
+        self.assertEqual((cyber["basis"], cyber["evidence"]), ("inferred", ""))
+        self.assertEqual(next(p for p in c["paths"] if p["name"] == "Data Analytics")["basis"], "said")
+
+    def test_career_report_separates_suggestions_from_confirmed_interests(self):
+        self.assertIn("A suggested option is the student's interest only if the student", reportlib.CAREER_PROMPT)
 
     def test_college_never_blocks_the_story_interview(self):
         sid = new_session(MANALI)
@@ -580,7 +640,7 @@ class VoiceFinish(unittest.TestCase):
         async def connect():
             return Upstream()
 
-        sid = new_session(MANALI)  # enough evidence once the check runs
+        sid = new_session(MANALI_FULL)  # enough evidence once the check runs, and both halves covered
         done = False
         with mock.patch.object(voice, "_connect", connect), mock.patch.object(ai, "chat_json", return_value=readiness()):
             with client.websocket_connect(f"/api/voice/ws?session_id={sid}", headers={"origin": "http://localhost:3000"}) as ws:
@@ -634,8 +694,8 @@ class VoiceFinish(unittest.TestCase):
         self.assertEqual(interview.turns(load(sid)), 1)  # the chip is not something the student said
 
 
-class VoiceTurns(unittest.TestCase):
-    """Spoken turns: the end of a turn is detected by the provider; a pause inside an answer must not split it."""
+class _RelayCall:
+    """Runs one relay call against a scripted fake provider (shared by the voice turn tests)."""
 
     LOUD = (b"\xb8\x0b" * 960)  # one 40 ms frame at amplitude 3000
 
@@ -659,15 +719,15 @@ class VoiceTurns(unittest.TestCase):
                 loop["l"] = asyncio.get_running_loop()
                 return await queue.get()
 
-        def push(event_type):  # from the test thread into the relay's event loop, thread-safely
-            loop["l"].call_soon_threadsafe(queue.put_nowait, json.dumps({"type": event_type}))
+        def push(event):  # from the test thread into the relay's event loop, thread-safely
+            loop["l"].call_soon_threadsafe(queue.put_nowait, json.dumps(event if isinstance(event, dict) else {"type": event}))
 
         async def connect():
             return Upstream()
 
         def fake_stt(pcm, lang=None):
             stt.append(len(pcm) / 48000)
-            return f"answer {len(stt)}"
+            return self.stt_text(len(stt)) if hasattr(self, "stt_text") else f"answer {len(stt)}"
 
         sid = new_session({"college": "X", "turns": [["student", "I coach chess."], ["assistant", "What was hard about it?"]]})
         main._voice_starts.clear()
@@ -694,11 +754,18 @@ class VoiceTurns(unittest.TestCase):
                         time.sleep(arg)
                 ws.send_text(json.dumps({"type": "end"}))
                 while True:
-                    m = ws.receive_json()
+                    raw = ws.receive()
+                    if raw.get("bytes") is not None:
+                        continue  # Ivy's audio forwarded to the browser
+                    m = json.loads(raw["text"])
                     msgs.append(m)
                     if m["type"] == "closed":
                         break
         return sent, stt, msgs, sid
+
+
+class VoiceTurns(_RelayCall, unittest.TestCase):
+    """Spoken turns: the end of a turn is detected by the provider; a pause inside an answer must not split it."""
 
     def test_provider_does_not_auto_reply_the_relay_does(self):
         sent, *_ = self._call([])
@@ -747,6 +814,66 @@ class VoiceTurns(unittest.TestCase):
         self.assertEqual(students[-2:], ["answer 1", "And then I wrote it down."])  # spoken part first, then the typed one
 
 
+class VoiceReliability(_RelayCall, unittest.TestCase):
+    """Failures that used to leave the student waiting in silence now recover or say what happened."""
+
+    TURN = [("up", "input_audio_buffer.speech_started"), ("mic", 1.0), ("up", "input_audio_buffer.committed"), ("sleep", 0.7)]
+    FAILED = {"type": "response.done", "response": {"status": "failed", "status_details": {"error": {"code": "server_error"}}}}
+
+    def test_a_failed_reply_is_retried_once_then_the_student_is_told(self):
+        sent, stt, msgs, _ = self._call(self.TURN + [("up", "response.created"), ("up", self.FAILED), ("sleep", 0.3),
+                                                     ("up", "response.created"), ("up", self.FAILED), ("sleep", 0.3)])
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 2)  # the turn's request + one retry
+        notices = [m["message"] for m in msgs if m["type"] == "notice"]
+        self.assertTrue(any("couldn't answer just then" in n for n in notices), notices)
+        self.assertTrue(any(m["type"] == "response_done" and m.get("audio") is False for m in msgs))
+
+    AUDIO = {"type": "response.output_audio.delta", "delta": base64.b64encode(b"\x00\x01" * 24000 * 5).decode()}  # 5 s of Ivy
+
+    def test_ivy_hearing_her_own_voice_is_not_saved_as_the_students_answer(self):
+        self.stt_text = lambda n: "What exactly did you do to get his homestay listed online"
+        coach = [("up", "response.created"), ("up", self.AUDIO),
+                 ("up", {"type": "response.output_audio_transcript.done", "transcript": "That's generous. What exactly did you do to get his homestay listed online?"}),
+                 ("up", {"type": "response.done", "response": {"status": "completed"}})]
+        sent, stt, msgs, sid = self._call(coach + self.TURN + [("sleep", 0.5)])
+        self.assertEqual(len(stt), 1)
+        self.assertIn("student_drop", [m["type"] for m in msgs])
+        self.assertTrue(any("own voice" in m.get("message", "") for m in msgs if m["type"] == "notice"))
+        self.assertEqual([m.content for m in load_msgs(sid) if m.role == "student"], ["I coach chess."])  # nothing new saved
+
+    def test_a_genuine_answer_that_echoes_ivys_words_is_kept(self):
+        self.stt_text = lambda n: "I did get his homestay listed online"  # mirrors her question, but it is an answer
+        coach = [("up", "response.created"), ("up", self.AUDIO),
+                 ("up", {"type": "response.output_audio_transcript.done", "transcript": "What exactly did you do to get his homestay listed online?"}),
+                 ("up", {"type": "response.done", "response": {"status": "completed"}})]
+        sent, stt, msgs, sid = self._call(coach + self.TURN + [("sleep", 0.5)])
+        self.assertNotIn("student_drop", [m["type"] for m in msgs])
+        self.assertEqual([m.content for m in load_msgs(sid) if m.role == "student"][-1], "I did get his homestay listed online")
+
+    def test_repeating_ivys_words_after_she_finished_speaking_is_kept(self):
+        self.stt_text = lambda n: "What exactly did you do to get his homestay listed online"
+        coach = [("up", "response.created"),  # no audio playing: the student is quoting her, not an echo
+                 ("up", {"type": "response.output_audio_transcript.done", "transcript": "What exactly did you do to get his homestay listed online?"}),
+                 ("up", {"type": "response.done", "response": {"status": "completed"}})]
+        sent, stt, msgs, sid = self._call(coach + self.TURN + [("sleep", 0.5)])
+        self.assertNotIn("student_drop", [m["type"] for m in msgs])
+
+    def test_each_failure_gets_its_own_retry_after_a_good_reply(self):
+        OK = {"type": "response.done", "response": {"status": "completed"}}
+        sent, *_ = self._call(self.TURN + [("up", "response.created"), ("up", self.FAILED), ("sleep", 0.3),   # retry 1
+                                           ("up", "response.created"), ("up", OK), ("sleep", 0.2),
+                                           ("client", {"type": "text", "text": "And then I wrote it down."}),
+                                           ("up", "response.created"), ("up", self.FAILED), ("sleep", 0.3)])  # retry 2
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 4)  # turn, retry, typed turn, retry
+
+    def test_a_failed_transcription_is_explained_not_silently_dropped(self):
+        self.stt_text = lambda n: ""
+        sent, stt, msgs, _ = self._call(self.TURN + [("sleep", 0.3)])
+        self.assertIn("student_drop", [m["type"] for m in msgs])
+        self.assertTrue(any("couldn't write that answer down" in m.get("message", "") for m in msgs if m["type"] == "notice"))
+        self.assertEqual(len([e for e in sent if e["type"] == "response.create"]), 1)  # Ivy still replies: she heard the audio
+
+
 def load_msgs(sid):
     with SessionLocal() as db:
         return list(db.get(BSession, sid).messages)
@@ -772,7 +899,7 @@ class Speed(unittest.TestCase):
         self.assertFalse(load(sid).answers["_readiness"]["ready"])
 
     def test_ready_verdict_from_the_background_closes_the_next_turn(self):
-        sid = new_session(MANALI)
+        sid = new_session(MANALI_FULL)
         with mock.patch.object(ai, "chat_json", return_value=readiness()), mock.patch.object(ai, "chat_text", return_value="Drafted question?"):
             r = client.post(f"/api/sessions/{sid}/chat").json()
         self.assertTrue(r["complete"])  # the check finished within the grace period: closes now
@@ -891,7 +1018,7 @@ class Preferences(unittest.TestCase):
         text = ai.coach_instructions(load(sid))
         self.assertIn("LANGUAGE: The student chose Hinglish", text)
         self.assertIn("Latin (Roman) letters", text)
-        self.assertIn("CAREER DISCOVERY", text)
+        self.assertIn("CAREER GUIDANCE", text)
         self.assertNotIn("LANGUAGE:", ai.coach_instructions(load(new_session(MANALI))))  # English is unchanged
         seen = []
 
@@ -921,7 +1048,7 @@ class CareerDiscovery(unittest.TestCase):
         sid = new_session({"college": "X", "turns": [["student", "I am interested in Data Science."]]})
         with mock.patch.object(ai, "chat_text", return_value="Data Science is... What do you enjoy?") as m:
             client.post(f"/api/sessions/{sid}/chat")
-        self.assertIn('named an interest in "data science"', m.call_args[0][0])
+        self.assertIn('just mentioned "data science"', m.call_args[0][0])
         say(sid, "I like data science because of numbers.")
         with mock.patch.object(ai, "chat_text", return_value="What sparked it?") as m:
             client.post(f"/api/sessions/{sid}/chat")
@@ -1316,8 +1443,8 @@ class NoRepeatedQuestions(unittest.TestCase):
             client.post(f"/api/sessions/{sid}/messages", json={"role": "student", "content": "I want to study economics, mostly markets."})
             client.post(f"/api/sessions/{sid}/chat")
         first, second = (c[0][0] for c in m.call_args_list[:1] + m.call_args_list[-1:])
-        self.assertIn("THIS TURN: the student just named an interest", first)
-        self.assertNotIn("THIS TURN: the student just named an interest", second)
+        self.assertIn("THIS TURN: the student just mentioned", first)
+        self.assertNotIn("THIS TURN: the student just mentioned", second)
 
 
 if __name__ == "__main__":

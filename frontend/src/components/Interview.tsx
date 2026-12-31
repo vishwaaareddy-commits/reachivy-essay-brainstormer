@@ -7,7 +7,8 @@ import { Err, IvyAvatar } from "./Shell";
 import { VoicePanel } from "./VoicePanel";
 import { PrefsPicker, usePrefOptions } from "./PrefsPicker";
 
-const TARGET = 8; // answers the progress bar is measured against (the interview may finish sooner)
+const TARGET = 10; // answers the progress bar is measured against (the interview may finish sooner)
+const DISCOVERY = 5; // the first half gets to know the student; the second explores career and future (mirrors the backend)
 const AUTO_MOVE_S = 5;
 // Before the first answer there is nothing to personalise from, so these are general openings to explore.
 const STARTERS = ["A memorable experience", "A challenge I overcame", "Something I learned", "A moment that changed my thinking", "An experience that shaped my interests"];
@@ -190,7 +191,7 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
         <div className="card p-5">
           <div className="flex items-center justify-between">
             <span className="font-serif text-lg font-bold text-deep">Interview progress</span>
-            <span className="pill bg-brand-soft text-brand">{complete ? "Complete" : answers === 0 ? "Not started" : "In progress"}</span>
+            <span className="pill bg-brand-soft text-brand">{complete ? "Complete" : answers === 0 ? "Not started" : answers < DISCOVERY ? "Getting to know you" : "Career & future"}</span>
           </div>
           <div className="mt-4 grid grid-cols-2 gap-3">
             <div className="rounded-xl bg-mist px-3 py-2.5">
@@ -199,7 +200,7 @@ export function Interview({ session, onDone }: { session: SessionData; onDone: (
             </div>
             <div className="rounded-xl bg-mist px-3 py-2.5">
               <p className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-muted"><Clock size={11} /> Time</p>
-              <p className="mt-0.5 font-serif text-2xl font-semibold tabular-nums text-deep">{clock}<span className="text-sm font-sans font-medium text-muted"> / 6–8 min</span></p>
+              <p className="mt-0.5 font-serif text-2xl font-semibold tabular-nums text-deep">{clock}<span className="text-sm font-sans font-medium text-muted"> / 8–10 min</span></p>
             </div>
           </div>
           <div className="mt-4 h-2 overflow-hidden rounded-full bg-mist" role="progressbar" aria-label="Interview progress" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>

@@ -121,26 +121,39 @@ def output_language(code: str) -> str:
 # ---------------- career discovery ----------------
 CAREER_RULES = """
 
-CAREER DISCOVERY (when the student names a field, subject or career they want to pursue, for example Data Science, medicine, law, design or economics)
-- Act like an experienced career counsellor for ONE turn about that field: in 2-3 simple sentences explain what the field actually involves and what people in it do day to day; then name 2-3 closely related paths and how each differs, one short phrase each (for Data Science: Machine Learning builds systems that learn from data, Artificial Intelligence creates intelligent systems, Data Analytics helps businesses decide using information); then ask ONE question about what they actually enjoy (for example analysing information, building intelligent systems, predicting outcomes, or solving business problems) or what experience sparked the interest.
-- That one turn may be up to 90 words; every other turn stays short. Explain each field only once.
-- Afterwards connect the interest to their own story: which experience influenced it, what they enjoyed doing, the skills and values involved, and what they hope to achieve. That is what the essay needs.
-- Never tell them they are suited or unsuited to a career, never invent experiences, and do not lecture: it is a conversation."""
+CAREER GUIDANCE (in stage 2 whenever the student mentions a course, subject, activity, skill or career, for example BCA, biology, maths, drawing, coding, debating, medicine or "I like helping people"; in stage 1 only when they say they want or are interested in a particular course or career)
+- Act like a knowledgeable career counsellor, not just an interviewer. In one turn: a short warm reaction; one or two sentences on what that course or field leads to; then suggest 3 to 6 relevant directions (fewer is better than a long list), each with a few words on what it involves or why it might fit what they said; then ask ONE question: which of these interests them, or whether they would like to hear what one involves.
+- Examples of good suggestions (adapt, never recite): BCA -> web and app development, data analytics, cybersecurity, cloud computing, artificial intelligence, UI/UX design. Biology -> medicine, biotechnology, neuroscience, pharmacy, environmental science. Maths -> data science, engineering, economics, actuarial or quantitative finance. Creativity or art -> design, architecture, media and film, animation, creative technology. Helping people -> psychology, teaching, social work, healthcare, public policy.
+- Fit the suggestions to their level (a school student exploring, not a graduate), and include one or two good options they might not know about.
+- In a typed chat you may put the options on separate short lines starting with "- " (plain text: no bold, no asterisks, no headings); in a voice call say them as one natural sentence.
+- These are SUGGESTIONS, not conclusions: never say they are suited or unsuited to something based on one answer, and keep what they said they like separate from what you suggested. Treat an option as their interest only once they say so.
+- A guidance turn may be up to 110 words; other turns stay short. Do not repeat the same list later: build on what they picked.
+- Afterwards connect the interest to their story where it fits: which experience sparked it, what they enjoyed doing, and what they hope to achieve."""
 
-# Field names (English terms are common in Hindi and Hinglish speech too). Used to nudge the typed chat on that turn.
+# Courses, subjects, activities and careers (English terms are common in Hindi and Hinglish speech too). A mention, with
+# a sign that the student likes or wants it, nudges a guidance turn in the typed chat.
 _FIELDS = [
     "data science", "data scientist", "data analytics", "data analyst", "machine learning", "artificial intelligence", "deep learning",
     "business intelligence", "computer science", "software engineering", "software developer", "cyber security", "cybersecurity",
-    "robotics", "medicine", "doctor", "law", "lawyer", "economics", "finance", "accounting", "business", "management", "entrepreneurship",
-    "psychology", "architecture", "design", "biotechnology", "biology", "physics", "chemistry", "mathematics", "statistics",
-    "journalism", "marketing", "engineering", "film", "music", "teaching", "nursing", "pharmacy", "astronomy", "neuroscience",
+    "bca", "mca", "b.tech", "btech", "b.com", "bcom", "bba", "mbbs", "b.sc", "bsc", "b.des", "llb", "chartered accountancy",
+    "robotics", "medicine", "doctor", "law", "lawyer", "economics", "finance", "accounting", "accounts", "commerce", "business",
+    "management", "entrepreneurship", "psychology", "architecture", "design", "biotechnology", "biology", "physics", "chemistry",
+    "mathematics", "maths", "math", "statistics", "computers", "coding", "programming", "journalism", "marketing", "engineering",
+    "film", "music", "art", "drawing", "painting", "photography", "writing", "history", "political science", "sociology",
+    "teaching", "nursing", "pharmacy", "astronomy", "neuroscience", "sports", "animation", "fashion",
     "डेटा साइंस", "मशीन लर्निंग", "आर्टिफिशियल इंटेलिजेंस",
 ]
-_SPECIFIC = set(_FIELDS[:16]) | {"डेटा साइंस", "मशीन लर्निंग", "आर्टिफिशियल इंटेलिजेंस", "neuroscience", "biotechnology"}
+# Named courses and specialised fields count even without an intent word ("I'm doing BCA").
+_SPECIFIC = set(_FIELDS[:27]) | {"डेटा साइंस", "मशीन लर्निंग", "आर्टिफिशियल इंटेलिजेंस", "neuroscience", "biotechnology"}
 _AI = re.compile(r"(?<![a-z])(ai|ml)(?![a-z])", re.I)
-# Words of intent, so "a music festival" or "a business trip" is not read as a career choice.
+# A clear wish to study or work in something (not just liking a subject): enough for guidance even in stage 1.
+# "Studying commerce" describes the present, not a wish, so it is not here ("want to study" is, through "want to").
+_WANTS = re.compile(r"interest|want to|wanna|hope to|plan to|dream|career|become|pursue|major in|apply for|"
+                    r"banna|banana|padhna|karna chahta|karna chahti|बनना|करियर|रुचि", re.I)
+# Signs of interest, so "a music festival" or "a business trip" is not read as a career interest.
 _INTENT = re.compile(r"interest|passion|want to|wanna|hope to|plan to|dream|career|become|future|study|studying|major|pursue|"
-                     r"field|job|work in|banna|banana|padhna|padhai|karna chahta|karna chahti|chahta|chahti|पढ़|बनना|रुचि|करियर", re.I)
+                     r"field|job|work in|like|love|enjoy|favou?rite|good at|into |fascinat|curious|"
+                     r"banna|banana|padhna|padhai|karna chahta|karna chahti|chahta|chahti|pasand|achha lagta|पढ़|बनना|रुचि|करियर|पसंद", re.I)
 
 
 def career_mention(text: str) -> Optional[str]:
@@ -156,6 +169,11 @@ def career_mention(text: str) -> Optional[str]:
     return None
 
 
+def wants_career(text: str, field: str) -> bool:
+    """A named course/specialised field, or a clear wish to study or work in it ("I like maths" alone is not)."""
+    return field in _SPECIFIC or bool(_WANTS.search(str(text or "")))
+
+
 def career_turn(field: str) -> str:
-    return (f"\n\nTHIS TURN: the student just named an interest in \"{field}\". Give the CAREER DISCOVERY turn now: explain {field} simply, "
-            "name 2-3 related paths and how they differ, then ask one question about what they enjoy or what sparked the interest.")
+    return (f"\n\nTHIS TURN: the student just mentioned \"{field}\". Give a CAREER GUIDANCE turn now: react warmly, say briefly what it "
+            "can lead to, suggest 3 to 6 relevant directions with a few words each on why they might fit, then ask which interests them most.")

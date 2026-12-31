@@ -283,7 +283,8 @@ def chat(sid: str, body: Optional[ChatIn] = None, db: Session = Depends(get_db))
             last_said = interview.student_msgs(s)[-1].content if interview.student_msgs(s) else ""
             field = prefs.career_mention(last_said)
             explained = (s.answers or {}).get("_careers") or []
-            if field and field not in explained and not focus:
+            # In stage 1 only a clear wish ("I'm interested in BCA") gets a guidance turn; a liked subject waits for stage 2.
+            if field and field not in explained and not focus and (interview.stage(s) == "career" or prefs.wants_career(last_said, field)):
                 system += prefs.career_turn(field)
                 set_meta(sid, _careers=[*explained, field])
             if focus:
@@ -302,6 +303,7 @@ def chat(sid: str, body: Optional[ChatIn] = None, db: Session = Depends(get_db))
                         text = alt
                     log.warning("chat %s: retry still repeated an earlier question (%s)", sid[:6], "used readiness question" if text == alt else "kept")
             timing = f"reply {time.time() - t0:.1f}s{' (incl. retry for repeated question)' if repeated else ''}"
+            text = ai.plain(text)  # the chat shows plain text: no **bold** markers
         except Exception as e:
             raise HTTPException(502, str(e))
         if check is not None:

@@ -23,9 +23,9 @@ export function VoicePanel({ v, available, mock, busy, unavailableNote = "", blo
     connecting: "Allow microphone access if your browser asks.",
     off: busy ? "One moment, Ivy is replying." : "Speak with Ivy as you would with a counsellor. Your chat history comes with you.",
     muted: "Tap the microphone to unmute.",
-    idle: "Answer out loud, or type it. Pauses to think are fine.",
-    listening: "Take your time.",
-    thinking: "Working out what to ask next.",
+    idle: "Ivy is listening. Answer out loud, or type it. Pauses to think are fine.",
+    listening: "Keep going. Ivy replies when you finish.",
+    thinking: "Got your answer. Working out what to say next.",
     speaking: "Start talking to interrupt.",
   }[mode];
   const connection = live ? "Live" : connecting ? "Connecting" : blocked ? "Unavailable" : v.status === "error" ? "Problem" : "Offline";

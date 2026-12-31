@@ -23,6 +23,23 @@ MANALI = {
     ],
 }
 
+# The same story carried through the career-and-future half of the interview (10 answers: 5 per stage).
+MANALI_FULL = {
+    "college": MANALI["college"],
+    "turns": MANALI["turns"] + [
+        ["assistant", "Economics can lead to development work, market research or public policy. Which of those draws you?"],
+        ["student", "Development economics, because I want to work on how small businesses in villages reach customers."],
+        ["assistant", "What kind of work do you enjoy day to day?"],
+        ["student", "I like talking to people and then working with the numbers to see what is really going on."],
+        ["assistant", "Where do you see yourself after college?"],
+        ["student", "Maybe at a policy research organisation, and one day starting something that helps small homestays get bookings."],
+        ["assistant", "What skills do you think that kind of work needs?"],
+        ["student", "Statistics and economics, and being able to talk to people like Ramesh without making them feel judged."],
+        ["assistant", "Which courses would help you build those?"],
+        ["student", "An economics degree with statistics, and maybe a short course in field research methods."],
+    ],
+}
+
 # Vague on purpose: Ivy and the readiness check must NOT treat this as enough.
 ROBOTICS = {
     "college": "BITS Pilani",

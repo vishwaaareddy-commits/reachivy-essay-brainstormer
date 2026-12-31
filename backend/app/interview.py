@@ -9,9 +9,12 @@ from typing import Dict, List, Optional
 
 from . import ai
 
-MIN_TURNS = 4          # never stop earlier than this unless the student asks
-MAX_TURNS = 9          # hard cap on student answers in the story interview
-TIME_LIMIT_S = 9 * 60  # soft cap; the target is 6-8 minutes
+MIN_TURNS = 4           # never stop earlier than this unless the student asks
+MAX_TURNS = 12          # hard cap on student answers
+TIME_LIMIT_S = 14 * 60  # soft cap (the target is 8-10 minutes; slower typists still get the career half). Below BREAK_S.
+TARGET_TURNS = 10       # what the progress bar is measured against
+DISCOVERY_TURNS = 5     # stage 1 (getting to know the student) is about the first half; then stage 2 (career and future)
+READY_MIN_TURNS = 2 * DISCOVERY_TURNS  # "enough information" never ends it before the career half has had as many answers
 PLACEHOLDER = "\u2026"
 
 PHASES = ("interview", "analysis", "report")
@@ -108,7 +111,7 @@ def stop_reason(s, ready: bool = False, now: Optional[datetime] = None) -> Optio
         return "turn_limit"
     if n >= MIN_TURNS and elapsed_seconds(s, now) >= TIME_LIMIT_S:
         return "time_limit"
-    if n >= MIN_TURNS and ready:
+    if n >= READY_MIN_TURNS and ready:
         return "enough_information"
     return None
 
@@ -149,18 +152,43 @@ def closing_instructions(reason: str) -> str:
 
 def state(s) -> Dict:
     ans = s.answers or {}
-    return {"phase": phase(s), "turns": turns(s), "target_turns": 7, "max_turns": MAX_TURNS,
+    return {"phase": phase(s), "turns": turns(s), "target_turns": TARGET_TURNS, "max_turns": MAX_TURNS, "stage": stage(s),
             "complete": phase(s) != "interview", "reason": ans.get("_stop_reason")}
 
 
 # ---------------- coach guidance appended to the instructions for the current turn ----------------
+def stage(s) -> str:
+    """'discovery' (getting to know the student) for about the first half, then 'career' (career and future)."""
+    return "discovery" if turns(s) < DISCOVERY_TURNS else "career"
+
+
+STAGE_GUIDE = {
+    "discovery": ("CONVERSATION STAGE 1 of 2: GETTING TO KNOW THE STUDENT. Keep it friendly and light at first; go deeper only as they "
+                  "open up. Choose the next topic from what they just said: who they are, what they study, what they enjoy, how others "
+                  "see them, experiences that shaped their thinking, something they are proud of, a challenge that taught them something. "
+                  "If one experience looks promising for the essay, follow it for a question or two. Do NOT offer lists of careers yet: if they "
+                  "mention a subject or activity they like, show interest and keep getting to know them (you will explore careers in "
+                  "stage 2). Only if they say they want a particular course or career, give one CAREER GUIDANCE turn, then carry on."),
+    "bridge": ("CONVERSATION STAGE 2 of 2 STARTS NOW: CAREER AND FUTURE. Make a natural bridge from what they have shared (for example "
+               "linking something they enjoy or did to what they might like to do next), then ask an open question about the work, "
+               "subjects or future they are drawn to."),
+    "career": ("CONVERSATION STAGE 2 of 2: CAREER AND FUTURE. Cover, as it fits, what kind of work they enjoy, preferred subjects and "
+               "activities, skills and strengths, industries and careers, courses and pathways, and long-term ambitions; skip what they "
+               "have already told you. Give CAREER GUIDANCE: suggest possibilities and ask which genuinely interest them. If they are "
+               "unsure, help them explore with a few options. Where it fits, link an interest to the experience that sparked it."),
+}
+
+
 def progress_guidance(s) -> str:
     n = turns(s)
     left = max(0, MAX_TURNS - n)
-    lines = [f"\n\nINTERVIEW PROGRESS (from the app): the student has given {n} answer(s). At most {left} more questions are allowed; "
-             "aim to finish within about 3-5 more."]
+    st = stage(s)
+    lines = [f"\n\nINTERVIEW PROGRESS (from the app): the student has given {n} answer(s); the conversation aims for about "
+             f"{TARGET_TURNS} and allows at most {left} more questions."]
     if n == 0:
         lines.append("Ask the opening question only.")
+    else:
+        lines.append(STAGE_GUIDE["bridge" if n == DISCOVERY_TURNS else st])
     ms = student_msgs(s)
     if ms and is_unsure(ms[-1].content):
         lines.append("The student's last answer was short or unsure. Do not repeat the question. Say it is fine, and make it easier: "

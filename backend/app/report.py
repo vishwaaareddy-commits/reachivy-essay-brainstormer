@@ -360,6 +360,8 @@ CAREER_PROMPT = (
     "You are an honest career counsellor reviewing a short interview with a high-school student. Use ONLY what the STUDENT said "
     "(coach lines are never facts). Never invent interests, experiences, grades or achievements. The student reads this: address "
     "them as 'you'.\n"
+    "During the interview the coach also SUGGESTED career options. A suggested option is the student's interest only if the student "
+    "then said they liked or wanted it; otherwise it can appear at most as an alternative to explore, with basis 'inferred'.\n"
     "Estimate how well a few career paths align with the interests, activities and motivations the student ACTUALLY described. "
     "This is interest alignment from one conversation, not aptitude: never claim they are suited or unsuited. Spread the scores "
     "honestly (do not give every path a high score); weaker evidence means a lower score and 'inferred' basis. If they named no "

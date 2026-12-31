@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import ai, interview, main, voice  # noqa: E402
 from app.db import BSession, SessionLocal, init_db  # noqa: E402
-from conversations import MANALI, ROBOTICS  # noqa: E402
+from conversations import MANALI, MANALI_FULL, ROBOTICS  # noqa: E402
 
 init_db()
 client = TestClient(main.app)
@@ -241,7 +241,7 @@ def say(sid, text):
 
 class Consistency(unittest.TestCase):
     def test_interview_ends_and_review_share_one_verdict(self):
-        sid = new_session(MANALI, answers={"experience": ""})
+        sid = new_session(MANALI_FULL, answers={"experience": ""})  # both halves of the interview covered
         with mock.patch.object(ai, "chat_json", return_value=assessment(REAL)) as model:
             with mock.patch.object(ai, "chat_text", return_value="should not be asked") as text_model:
                 r = client.post(f"/api/sessions/{sid}/chat").json()
